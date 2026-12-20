@@ -41,6 +41,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'glyph_reader.dart';
+import 'watch_certainty.dart';
 import 'watch_diagnostics.dart';
 import 'watch_frame.dart';
 import 'watch_tracker.dart';
@@ -111,6 +112,71 @@ class WatchConfig {
   final int minAgree;
   final int voteWindowMs;
 
+  /// Board guard: a hero card whose rank glyph is flatter than this (height
+  /// over width, in image axes) lies on the table, seen at a low angle: not
+  /// the player's card. Held cards read 1.04 and up on the owner's first
+  /// footage, but a fanned, tilted Omaha hand reads far lower (a glyph
+  /// turned 40 degrees is wider than tall): off since build 50, replaced by
+  /// [uprightFlatAspect]. 0 = off.
+  final double flatAspect;
+
+  /// Board guard on the card's own axes (GlyphHit.uprightAspect): the
+  /// rank glyph measured along the card, so a card tilted in a fanned hand
+  /// is not mistaken for a flat one. 0 = off. 1.0: on the game-night
+  /// recordings (Nov 5) it dropped 16 of 27 wrong reads and 4 of 247 right.
+  final double uprightFlatAspect;
+
+  /// Hero cards taken from one read: 2 (hold'em pair) or up to 4 (a fanned
+  /// Omaha hand shows all its corner indices at once).
+  final int heroCardsMax;
+
+  /// Fewest cards (3 or 4) a card episode must show, each in two frames,
+  /// to be reported as a hand of more than two cards. 4 since build 50:
+  /// with every card of a read counted, one stray misread next to a
+  /// hold'em pair made a 3-card "hand" (mock1: 2 wrong logs at 3, none at
+  /// 4); an Omaha hand whose fourth card stays hidden logs as its pair.
+  final int omahaMinCards;
+
+  /// Reader options (readGlyphs looseInk / coarsePass): glyphs of unsure
+  /// ink colour, and a half-size pass for cards close to the lens.
+  final bool looseInk;
+  final bool coarsePass;
+
+  /// The learned corner reader (corner_detector.dart) next to the glyph
+  /// finder: its reads join the finder's, the best per card wins. On the
+  /// Nov 5 game-night stills it reads close, tilted, thin, maroon and
+  /// "10" indices the finder never pairs (tmp/watch-gamenight-20261105.html,
+  /// "Learned detector").
+  final bool cornerReader;
+
+  /// Its reads at or above this (P(rank) x P(suit)) are confident. 0.90
+  /// since the corner reader reads more spots per frame (Nov 7 card audit,
+  /// tool/card_audit.sh): it keeps the wrong cards on the game-night peek
+  /// stills at build 53's count (0.85 kept 3 more, 0.93 lost 6 right ones).
+  final double cornerScore;
+
+  /// Board guard: two hero cards whose glyph sizes differ more than this
+  /// are not both in the hand; the smaller (farther) one is dropped. Held
+  /// pairs read 1.34 at most. 0 = off.
+  final double maxSizeRatio;
+
+  /// Board guard: a frame with more confident cards than this (a flop is
+  /// three) does not vote. 0 = off: at 2 it cost 1-2 hands per mock1 input
+  /// (a held pair often reads a third, stray card).
+  final int maxCardsInView;
+
+  /// Forget the votes when the whole view changes (the gate re-learns its
+  /// background). Off: a hand sweeping close to the lens trips that check
+  /// several times a peek, and each reset threw away reads of the cards
+  /// still being peeked at (mock1: two hands lost that way).
+  final bool resetVotesOnGlobal;
+
+  /// A hand that started unread (the cards changed but were not agreed
+  /// on) keeps the votes for the cards that started it: they are the new
+  /// hand's, and the next frames usually complete the pair. Off: no hand
+  /// gained on the harness inputs.
+  final bool keepUnreadVotes;
+
   /// One frame is enough when both cards score at least this (and no other
   /// card was read in the vote window): a quick peek that only gave the
   /// reader one good frame can still log. 1.0+ turns it off. 0.92: the
@@ -178,6 +244,18 @@ class WatchConfig {
     this.findBoard = false,
     this.minAgree = 2,
     this.voteWindowMs = 2500,
+    this.flatAspect = 0,
+    this.uprightFlatAspect = 1.0,
+    this.heroCardsMax = 4,
+    this.omahaMinCards = 4,
+    this.looseInk = true,
+    this.coarsePass = true,
+    this.cornerReader = true,
+    this.cornerScore = 0.90,
+    this.maxSizeRatio = 1.6,
+    this.maxCardsInView = 0,
+    this.resetVotesOnGlobal = false,
+    this.keepUnreadVotes = false,
     this.singleFrameScore = 0.92,
     this.emptyReadsBeforeBackoff = 4,
     this.maxBackoffMs = 2000,
@@ -407,46 +485,112 @@ class PeekVoter {
   final int minAgree, windowMs, memoryMs;
   PeekVoter({this.minAgree = 2, this.windowMs = 2500, this.memoryMs = 90000});
 
-  final List<(int, List<int>)> _reads = [];
-  final List<(int, List<int>)> _pairs = [];
+  /// (ms, cards, each card's reader score or null).
+  final List<(int, List<int>, List<double?>)> _reads = [];
+  final List<(int, List<int>, List<double?>)> _pairs = [];
+
+  /// The evidence behind the pair the last [add] returned (null when it
+  /// returned none): scores, agreeing frames and the strongest rival, for
+  /// the certainty shown on the watch (watch_certainty.dart). Diagnostics
+  /// only: it never changes which pair is agreed.
+  PairEvidence? lastEvidence;
 
   /// No card other than [cards] was read in the current window.
   bool onlyCards(List<int> cards) => _reads.every((r) => r.$2.every(cards.contains));
 
-  void reset() {
-    _reads.clear();
-    _pairs.clear();
+  /// Forgets every read, except those of the cards in [keep] (a new hand
+  /// whose cards were seen but not yet agreed on).
+  void reset({Iterable<int> keep = const []}) {
+    final k = keep.toSet();
+    if (k.isEmpty) {
+      _reads.clear();
+      _pairs.clear();
+      return;
+    }
+    final kept = [
+      for (final (t, cs, ss) in _reads)
+        if (cs.any(k.contains))
+          (
+            t,
+            [for (final c in cs) if (k.contains(c)) c],
+            [for (var i = 0; i < cs.length; i++) if (k.contains(cs[i])) ss[i]],
+          )
+    ];
+    _reads
+      ..clear()
+      ..addAll(kept);
+    _pairs.removeWhere((p) => !p.$2.every(k.contains));
   }
 
   /// Frames that read the best pair together (diagnostics).
   int bestAgree = 0;
 
-  /// Adds one frame's confident cards; returns the agreed pair (high card
-  /// first) or null.
-  List<int>? add(List<int> cards, int tMs) {
+  /// Adds one frame's confident cards (and optionally each one's reader
+  /// [scores], same order: they only feed [lastEvidence]); returns the
+  /// agreed pair (high card first) or null.
+  List<int>? add(List<int> cards, int tMs, [List<double>? scores]) {
+    lastEvidence = null;
+    final sc = <double?>[for (var i = 0; i < cards.length; i++) scores != null && i < scores.length ? scores[i] : null];
     _reads.removeWhere((r) => tMs - r.$1 > windowMs);
     _pairs.removeWhere((r) => tMs - r.$1 > memoryMs);
-    if (cards.isNotEmpty) _reads.add((tMs, cards));
-    final short = _shortWindow();
+    if (cards.isNotEmpty) _reads.add((tMs, cards, sc));
+    var short = _shortWindow();
+    // Only a frame that shows one of the pair's cards reports it: an empty
+    // frame adds no evidence, and re-reporting old votes there turned the
+    // next hand's peek into a "confirm" of the last hand (mock2: J♥ 6♣ lost
+    // once the votes survived global changes).
+    if (short != null && !cards.any(short.contains)) short = null;
+    if (short != null) lastEvidence = _windowEvidence(short);
     if (cards.length < 2) return short;
     // Across peeks: this frame's pair against remembered two-card frames.
     final p = canonicalPair([cards[0], cards[1]]);
+    final ps = cards[0] == p[0] ? [sc[0], sc[1]] : [sc[1], sc[0]];
     final counts = <(int, int), int>{};
-    for (final (_, q) in _pairs) {
+    for (final (_, q, _) in _pairs) {
       counts[(q[0], q[1])] = (counts[(q[0], q[1])] ?? 0) + 1;
     }
-    _pairs.add((tMs, p));
+    _pairs.add((tMs, p, ps));
     if (short != null) return short;
     final mine = (counts[(p[0], p[1])] ?? 0) + 1;
     final rival = counts.entries.where((e) => e.key != (p[0], p[1])).fold(0, (m, e) => math.max(m, e.value));
     bestAgree = math.max(bestAgree, mine);
-    if (mine >= minAgree && mine > rival) return p;
+    if (mine >= minAgree && mine > rival) {
+      final same = [for (final q in _pairs) if (q.$2[0] == p[0] && q.$2[1] == p[1]) q.$3];
+      lastEvidence = PairEvidence(
+          scoreHigh: meanScore(same.map((s) => s[0])),
+          scoreLow: meanScore(same.map((s) => s[1])),
+          agree: mine,
+          rival: rival,
+          via: 'memory');
+      return p;
+    }
     return null;
+  }
+
+  /// Evidence for [pair] agreed in the vote window.
+  PairEvidence _windowEvidence(List<int> pair) {
+    double? mean(int card) => meanScore([
+          for (final (_, cs, ss) in _reads)
+            for (var i = 0; i < cs.length; i++)
+              if (cs[i] == card) ss[i]
+        ]);
+    int seen(int card) => _reads.where((r) => r.$2.contains(card)).length;
+    var rival = 0;
+    final others = <int>{for (final (_, cs, _) in _reads) ...cs}..removeAll(pair);
+    for (final c in others) {
+      rival = math.max(rival, seen(c));
+    }
+    return PairEvidence(
+        scoreHigh: mean(pair[0]),
+        scoreLow: mean(pair[1]),
+        agree: math.min(seen(pair[0]), seen(pair[1])),
+        rival: rival,
+        via: 'window');
   }
 
   List<int>? _shortWindow() {
     final votes = <int, int>{};
-    for (final (_, cs) in _reads) {
+    for (final (_, cs, _) in _reads) {
       for (final c in cs.toSet()) {
         votes[c] = (votes[c] ?? 0) + 1;
       }
@@ -476,7 +620,33 @@ class ReadJob {
   /// Short side of the whole frame at the crop's scale (readGlyphs'
   /// scaleShortSide).
   final int scaleShortSide;
-  const ReadJob(this.rgba, this.width, this.height, this.tMs, this.scaleShortSide);
+
+  /// Where the crop came from: its box in the frame, and the turn and
+  /// mirror applied to it (to map read positions back to the frame).
+  final PixRect? box;
+  final int rotation;
+  final bool mirrored;
+
+  /// Short side of the whole frame (pixels).
+  final int frameShort;
+  const ReadJob(this.rgba, this.width, this.height, this.tMs, this.scaleShortSide,
+      {this.box, this.rotation = 0, this.mirrored = false, this.frameShort = 0});
+
+  /// A point of the crop as read (0..1 of the upright crop's width and
+  /// height) in frame pixels.
+  (double, double) framePoint((double, double) at) {
+    final b = box;
+    if (b == null) return at;
+    final (u, v) = at;
+    var (p, q) = switch (((rotation % 360) + 360) % 360) {
+      90 => (v, 1 - u),
+      180 => (1 - u, 1 - v),
+      270 => (1 - v, u),
+      _ => (u, v),
+    };
+    if (mirrored) p = 1 - p;
+    return (b.x0 + p * b.w, b.y0 + q * b.h);
+  }
 }
 
 enum WatchStatus { idle, burst, reading }
@@ -510,6 +680,26 @@ class WatchPipeline {
   final List<(int, Set<int>)> lookEnds = [];
   final Map<int, int> _lookCounts = {};
 
+  /// Omaha and other 3-4 card games: hero cards per card episode, and the
+  /// hand last reported from them ([_omahaHand]).
+  final Map<int, int> _epCounts = {};
+  int _epCountsEpisode = -1;
+  List<int>? _omahaSent;
+
+  /// [WatchConfig.omahaMinCards] (to four) cards each read in at least two
+  /// frames of this card episode, the weakest at least 40% as often as the
+  /// strongest: a hand of more than two cards (high card first). Null
+  /// otherwise.
+  List<int>? _omahaHand() {
+    final ranked = _epCounts.entries.where((e) => e.value >= 2).toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    if (ranked.length < cfg.omahaMinCards) return null;
+    final top = ranked.first.value;
+    final keep = [for (final e in ranked.take(4)) if (e.value >= top * 0.4) e.key];
+    if (keep.length < cfg.omahaMinCards) return null;
+    return keep..sort((a, b) => b.compareTo(a));
+  }
+
   int _lastGateMs = -1 << 40;
   int _burstUntil = -1 << 40;
   int _lastChangeMs = -1 << 40;
@@ -542,6 +732,16 @@ class WatchPipeline {
   int _lastReadMs = -1 << 40;
 
   bool get readerBusy => _busy;
+
+  /// Frame-clock ms of the last card-like change (the peek gate's
+  /// candidate); very negative before the first. Read-only.
+  int get lastCardLikeMs => _lastCandidateMs;
+
+  /// Frame-clock ms of the last read that found hole cards (after the
+  /// board guards): a peek going on. Board cards, chips and hands moving
+  /// on the felt make frames card-like nearly all the time at a live
+  /// table, so this, not [lastCardLikeMs], says when the lens is free.
+  int get lastHeroCardMs => _lastCardMs;
   PeekRecord? get currentPeek => _peek;
 
   WatchStatus status(int tMs) =>
@@ -560,7 +760,7 @@ class WatchPipeline {
     counts.gated++;
     final g = gate.update(f, tMs);
     if (g.global) {
-      voter.reset();
+      if (cfg.resetVotesOnGlobal) voter.reset();
       return null;
     }
     if (g.changed >= cfg.minCells) {
@@ -630,15 +830,41 @@ class WatchPipeline {
     final (rgba, w, h) = rotateRgba(crop, cw, ch, rotation);
     if (cfg.whiteBalance) whiteBalance(rgba);
     final scale = box.w == 0 ? 1.0 : cw / box.w;
-    return ReadJob(rgba, w, h, tMs, (math.min(f.width, f.height) * scale).round());
+    return ReadJob(rgba, w, h, tMs, (math.min(f.width, f.height) * scale).round(),
+        box: box, rotation: rotation, mirrored: mirror, frameShort: math.min(f.width, f.height));
   }
 
+  /// The evidence behind the pair the last [onRead] returned (null when it
+  /// returned none): feeds the certainty on the watch buzz and in the log.
+  PairEvidence? lastEvidence;
+
   /// The reader finished [job]. Returns the agreed pair (high card first)
-  /// when this read completed one, else null. [readMs] feeds diagnostics.
+  /// when this read completed one, else null (see [lastEvidence]). [readMs]
+  /// feeds diagnostics.
   List<int>? onRead(ReadJob job, GlyphReadResult r, {int readMs = 0}) {
     _busy = false;
     counts.readMs += readMs;
-    final cards = [for (final c in r.hero) if (c.confident) c.card];
+    final guardedBefore = counts.boardGuarded;
+    final all = cfg.heroCardsMax > 2 ? heroHits(r) : null;
+    final hero = all == null ? heroCards(r) : all.take(2).toList();
+    final cards = [for (final c in hero) if (c.confident) c.card];
+    final scores = [for (final c in hero) if (c.confident) c.score];
+    lastEvidence = null;
+    final pk = _peek;
+    if (pk != null) {
+      pk.guarded += counts.boardGuarded - guardedBefore;
+      for (var i = 0; i < r.hero.length; i++) {
+        if (!r.hero[i].confident) continue;
+        if (i < r.heroSizes.length) pk.minGlyphSize = math.min(pk.minGlyphSize ?? 1, r.heroSizes[i]);
+        if (i < r.heroAspects.length) pk.minAspect = math.min(pk.minAspect ?? 99, r.heroAspects[i]);
+      }
+      final ratio = r.heroSizeRatio;
+      if (ratio != null && r.hero.every((c) => c.confident)) {
+        pk.maxSizeRatio = math.max(pk.maxSizeRatio ?? 0, ratio);
+      }
+      if (cards.length == 2) pk.framesTwoCards++;
+      pk.cardsSeen.addAll(cards);
+    }
     _lastReadEmpty = cards.isEmpty;
     if (r.hero.isEmpty) {
       _emptyReads++;
@@ -678,23 +904,105 @@ class WatchPipeline {
         p.framesReadable++;
       }
     }
-    var pair = voter.add(cards, job.tMs);
+    if (_epCountsEpisode != cardEpisode) {
+      _epCounts.clear();
+      _epCountsEpisode = cardEpisode;
+      _omahaSent = null;
+    }
+    for (final c in all == null ? cards : [for (final h in all) if (h.confident) h.card]) {
+      _epCounts[c] = (_epCounts[c] ?? 0) + 1;
+    }
+    var pair = voter.add(cards, job.tMs, scores);
+    var evidence = voter.lastEvidence;
+    final omaha = _omahaHand();
+    if (omaha != null) {
+      // More than two cards in this look: report the hand when it is new
+      // or grew, never a pair of it (two of four would look like a hand).
+      final sent = _omahaSent;
+      final fresh = sent == null || sent.length != omaha.length || !omaha.every(sent.contains);
+      if (!fresh) return null;
+      _omahaSent = omaha;
+      pair = omaha;
+      evidence = null;
+      counts.omaha++;
+    }
     if (p != null) p.agree = math.max(p.agree, voter.bestAgree);
     if (pair == null &&
-        r.hero.length == 2 &&
-        r.hero[0].card != r.hero[1].card &&
-        r.hero.every((c) => c.score >= cfg.singleFrameScore) &&
+        omaha == null &&
+        hero.length == 2 &&
+        hero[0].card != hero[1].card &&
+        hero.every((c) => c.score >= cfg.singleFrameScore) &&
         voter.onlyCards(cards)) {
       pair = canonicalPair(cards);
       counts.singleFrame++;
+      final hi = hero[0].card == pair[0] ? 0 : 1;
+      evidence = PairEvidence(scoreHigh: hero[hi].score, scoreLow: hero[1 - hi].score, agree: 1, via: 'single');
     }
     if (pair == null) return null;
+    lastEvidence = evidence;
     _nextReadMs = math.max(_nextReadMs, job.tMs + cfg.satisfiedReadGapMs);
     if (p != null && p.confidentMs == null) {
       p.confidentMs = job.tMs;
       p.cards = pair;
     }
     return pair;
+  }
+
+  /// The reader's hero cards minus those the board guards rule out (cards
+  /// lying on the table, a far card next to a near one, a frame showing
+  /// more cards than a hand). Dropped cards are counted in
+  /// [StageCounts.boardGuarded].
+  List<GlyphCard> heroCards(GlyphReadResult r) {
+    final hero = r.hero;
+    if (hero.isEmpty) return hero;
+    if (cfg.maxCardsInView > 0 && r.cardsInView > cfg.maxCardsInView) {
+      counts.boardGuarded += hero.length;
+      return const [];
+    }
+    final keep = List<bool>.filled(hero.length, true);
+    if (cfg.flatAspect > 0 && r.heroAspects.length == hero.length) {
+      for (var i = 0; i < hero.length; i++) {
+        if (r.heroAspects[i] < cfg.flatAspect) keep[i] = false;
+      }
+    }
+    final sz = r.heroSizes;
+    if (cfg.maxSizeRatio > 0 && hero.length == 2 && sz.length == 2) {
+      final ratio = r.heroSizeRatio!;
+      if (ratio > cfg.maxSizeRatio) keep[sz[0] < sz[1] ? 0 : 1] = false;
+    }
+    if (keep.every((k) => k)) return hero;
+    counts.boardGuarded += keep.where((k) => !k).length;
+    return [
+      for (var i = 0; i < hero.length; i++)
+        if (keep[i]) hero[i]
+    ];
+  }
+
+  /// Up to [WatchConfig.heroCardsMax] cards of one read (a fanned Omaha
+  /// hand shows all four indices), best first, minus those the board
+  /// guards rule out: a rank glyph flatter than [WatchConfig.flatAspect]
+  /// (image axes) or [WatchConfig.uprightFlatAspect] (the card's own axes),
+  /// or one much smaller than the biggest card read ([WatchConfig.
+  /// maxSizeRatio]: farther away, on the table). Counted in
+  /// [StageCounts.boardGuarded].
+  List<GlyphCard> heroHits(GlyphReadResult r) {
+    // A result without per-card geometry: the pair guards.
+    if (r.hits.isEmpty) return heroCards(r);
+    final hits = r.hits.where((h) => h.confident).toList();
+    if (hits.isEmpty) return const [];
+    final big = hits.map((h) => h.size).reduce(math.max);
+    final out = <GlyphCard>[];
+    for (final h in hits) {
+      final flat = (cfg.flatAspect > 0 && h.aspect < cfg.flatAspect) ||
+          (cfg.uprightFlatAspect > 0 && h.uprightAspect < cfg.uprightFlatAspect);
+      final far = cfg.maxSizeRatio > 0 && big / h.size > cfg.maxSizeRatio;
+      if (flat || far || out.length >= cfg.heroCardsMax) {
+        if (flat || far) counts.boardGuarded++;
+        continue;
+      }
+      out.add(GlyphCard(h.card, h.score, 1, confident: true));
+    }
+    return out;
   }
 
   /// What the hand tracker made of the pair this peek agreed on.
@@ -713,6 +1021,14 @@ class WatchPipeline {
 
   /// A new hand began (Next hand, or a new pair): old votes must not mix in.
   void resetVotes() => voter.reset();
+
+  /// The caller applied tracker decision [d]: a new hand forgets the old
+  /// votes (an unread one keeps those of the cards that started it, with
+  /// [WatchConfig.keepUnreadVotes]).
+  void votesAfter(WatchDecision d) {
+    if (!d.startsHand) return;
+    voter.reset(keep: cfg.keepUnreadVotes && d.action == WatchAction.newHandUnread ? d.cards : const []);
+  }
 
   /// Ends the open peek (the camera stopped, or the harness reached the end).
   void flush(int tMs) {

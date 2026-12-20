@@ -141,6 +141,8 @@ Timeline buildTimeline(Iterable<NightEvent> organizerEvents, {MergeOptions opts 
         if (n is int && c is List) boards[n] = c.cast<int>();
       case EventKind.end:
         end = e.ms;
+      case EventKind.resume:
+        end = null;
       case EventKind.clock:
         final j = e.data['j'];
         if (j is Map) clock = j.cast<String, Object?>();
@@ -600,7 +602,8 @@ List<Entry> _entries(DeviceInfo d, Iterable<NightEvent> events) {
         }
       case EventKind.cards:
         first.putIfAbsent(e, () => ev.ms);
-        had.add(e);
+        // `local`: the cards stay on that phone (cloud_logs.dart), none to fetch.
+        if (ev.data['local'] != true) had.add(e);
         final c = ev.data['c'];
         if (c is List && c.length == 2) {
           cards[e] = c.cast<int>();

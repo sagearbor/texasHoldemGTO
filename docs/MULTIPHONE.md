@@ -37,7 +37,13 @@ night's log.
    the sharing switch. It comes back from the QR icon on the hand logger.
 2. **Join.** A player: Home game → Join a table night → photograph the QR
    (ML Kit reads it on the phone; or type the code), tap their name from
-   the organizer's list, check the sharing switch (on by default), Join.
+   the organizer's list, Join. A joiner's hands are private by default:
+   the join (name) goes up, and the seat-finding signals (see below), but
+   no taps or cards unless they turn on Advanced, "Share my hands with the
+   table (for stats)" (also on the pad; one-tap nearby joins too). Next to
+   it, "Share seat-finding signals (Bluetooth)" is ON by default: which
+   Felt Notes phones this one hears and how loud, plus the phone model,
+   for the seat radar. Nothing about cards or actions.
    That is the only moment phones need to be near each other.
 3. **During the night nobody needs a network.** The organizer runs the
    hand logger exactly as before (first-orbit dealer taps, Next hand, own
@@ -66,7 +72,7 @@ source of truth; the cloud copy can always be rebuilt from it.
 | `play` | any | `e, a, f?` | one tap: entry no., call / raise / fold, facing |
 | `cards` | any | `e, c, h?, done?` | own hole cards for entry `e` (cloud copy: `{e}` only) |
 | `undo` | any | `e` | withdraw entry `e` |
-| `share` | any | `on` | sharing with the table on / off (recorded at join) |
+| `share` | any | `on, bt?` | hand sharing on / off (recorded at join); `bt: false` = seat-finding signals off (absent = on) |
 | `leave` | any | | gone for the night |
 | `seats` | organizer | `seats: [[pid, name]..]` | clockwise table from the next hand on |
 | `hand` | organizer | `n, d` | hand `n` starts now, dealer pid `d` |
@@ -76,6 +82,7 @@ source of truth; the cloud copy can always be rebuilt from it.
 | `boardFix` | any | `n, c` | one tap to confirm / fix hand `n`'s board; beats the cameras, loses to `board` |
 | `end` | organizer | | night over |
 | `clock` | organizer | `j` | the blind clock (BlindClock json) |
+| `resume` | organizer | | End game night taken back: cancels the `end` before it |
 
 Every event carries the phone's own clock (`ms`). An **entry** groups what a
 player recorded for one hand: cards then a tap within 3 minutes are one
@@ -194,21 +201,25 @@ nights/{nightId}/cards/{deviceId}_{e} {uid, deviceId, e, c: [a, b], at, expireAt
   it; `count` must equal the events list and never shrink in place (a
   stale re-upload cannot erase events); the owner may delete it (sharing
   turned off). Members read every log.
-* **What a log holds** (`cloudEvents`): sharing **on**: everything, except
-  that a `cards` event is cut down to `{e}` ("had cards"). Sharing **off**:
-  only `join`, `share`, `leave` and the organizer's bookkeeping (`seats`,
-  `hand`, `unhand`, `board`, `end`, `clock`); no `play`, `cards` or `undo`.
+* **What a log holds** (`cloudEvents`): always `join`, `share`, `leave`
+  and the organizer's bookkeeping (`seats`, `hand`, `unhand`, `board`,
+  `end`, `clock`). Seat-finding signals (`seatSignals`: `sense`, `device`,
+  `seat`) by their own switch, **on** by default for hosts and joiners
+  (they say who sits near whom, nothing about cards). Hand sharing **on**:
+  `play`, `undo` and `cards` cut down to `{e}` ("had cards"); **off** (the
+  default): none of them.
   Switching off rewrites the log (delete + write when it shrinks) and
   deletes the card documents, so what was shared is gone.
 * **Cards** never sit in a log. A phone writes a card document for an
-  entry only once that hand is over (`releasedCards`): a later live entry
-  exists, or the organizer's own closed hand (`done`), or 6 minutes passed
-  since the cards were entered. The rules then keep it unreadable to
-  everyone, owner included, until **2 minutes after it was written** (server
+  entry only **20 minutes after the cards were entered** (`releasedCards`),
+  with no early release: a later entry can be a misread re-peek of the same
+  hand, so "a later hand started" is not proof the hand is over. The rules
+  then keep it unreadable to everyone, owner included, until **20 minutes
+  after it was written** (server
   time, `at == request.time` so it cannot be back-dated), and nobody can
   list card documents: the TV asks for them one by one.
 * **The TV** shows a card only for a hand that is over (a later hand has
-  started, or the night ended) **and** ended at least 3 minutes ago, and
+  started, or the night ended) **and** ended at least 20 minutes ago, and
   only asks Firestore for it then (`CardFetcher`: missing or held cards are
   retried after 1, 2, 4 ... 10 minutes). Stats (hands, VPIP, PFR, recent
   actions) count finished hands at once.
@@ -247,11 +258,50 @@ and delete, TV member).
   reply means one identical rewrite; the merge unions by `deviceId_seq`.
 * **Offline:** failures back off 5 s, 10 s ... capped at 1 minute (failed
   requests cost nothing); going to the background or coming back flushes
-  at once.
+  at once. A cloud that failed to start is tried again every 30 s (and by
+  the Retry button). The host's QR sheet, the player pad and the seat
+  radar show one line: "Connected · last upload 1 min ago" or "Offline:
+  <step> failed <when> (<error>)".
+* **Seat radar cadence:** while a night is on, each phone scans Bluetooth
+  4 s every 10 s and writes a `sense` event per ~15 s window; uploads go
+  at most every 20 s; the open radar fetches every 10 s and uses each
+  phone's last 6 windows. Battery: the radio is busy about 40 % of the
+  time during a night (was ~13 % at 30 s), roughly 2 to 4 % battery an
+  hour more on a Pixel; reads: about 6 per minute per phone's log while
+  the radar is open on the host.
+* **Radar pulse (0.3.3+45):** the host's game advert carries a pulse
+  counter in byte 15 (0 before; builds 38-44 ignore it). Pulse on the
+  radar, the radar opening, or a new phone of the night heard: the host
+  bumps the counter and scans 5 s without a break; each joined phone that
+  hears a new counter does the same on its next round, writes one `sense`
+  event (`pulse`, `why`, `p` as usual, `mad` per peer x10) and uploads at
+  once. At most one pulse per 20 s. The host fetches 5 s and 15 s after its
+  burst. No internet needed for the pulse itself.
+* **Radar shapes:** 72 cells around the chair line; Puzzle partitions them
+  (one contiguous arc per person, cyclic order kept, low cells grey),
+  Overlap shows each person's 60% run. Cells smoothed (half-life 30 s,
+  reset by a pulse); shapes tween 600 ms. See lib/radar/radar_shapes.dart.
 * **Late joiner:** counts from the first hand after the organizer seats
   them (or every hand, if never seated).
 * **Leaving:** a player's `leave` stops their hands even if the organizer
   forgets to unseat them; the TV shows "left" with their stats.
+* **Host ends the night:** a joined phone asks the cloud every 45 s
+  (whatever screen is showing), at once when the app comes back to the
+  foreground, and when the host's Bluetooth advert has been gone 30 s;
+  once the organizer's log ends with `end` it says "Sage ended the game",
+  leaves and goes back to Play. (Night 3QRM3V67: the pad's old 90 s check
+  ran only on the pad, and the son's phone slept through the End.) No cloud: after 5 minutes without the host's Bluetooth advert
+  it offers "The host's game seems to have ended · Leave" (never automatic).
+* **Nothing allowed is lost:** a night this phone leaves (or whose host
+  ended it) with anything unsent goes into an outbox (`sync.outbox`);
+  it keeps uploading for 10 minutes (long enough for held cards to come
+  due) and again on every launch until the cloud has it all. The log is
+  never deleted by leaving. The rules have no "ended" state, so a
+  member's log and card writes are accepted after the end, until expiry.
+* **End taken back:** Undo on the snackbar, or History → "Resume this
+  night" (the latest night, within 12 h), reopens the session; the table
+  night re-attaches (same code) and the organizer logs `resume`, which
+  cancels the `end` before it (merge, TV, pads). Older builds skip it.
 * **Organizer's phone dies:** the TV keeps the last state; after 5 minutes
   without an organizer upload the status turns amber ("organizer's phone
   quiet · last update 7 min ago"). The organizer's log is on the phone:
@@ -295,6 +345,10 @@ region or a paid plan (the owner's call: never enable billing here).
 
 * Cloud is **on** by default (`lib/sync/cloud_config.dart`); Firebase is
   started only the first time a table night needs it, never at launch.
+  It must be the **[DEFAULT]** Firebase app: cloud_firestore's
+  `instanceFor(app:)` still calls `Firebase.app()`, so a named app alone
+  fails on phones with `[core/no-app]` (builds up to 0.3.3+42: no phone
+  ever reached Firestore). `test/firebase_init_test.dart` guards it.
   `--dart-define=FELT_CLOUD=false` builds a local-only app;
   `--dart-define=FELT_FB_PROJECT=demo-feltnotes --dart-define=FELT_FB_EMULATOR=10.0.2.2:8012`
   points at a local emulator.

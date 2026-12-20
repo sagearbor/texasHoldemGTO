@@ -41,7 +41,126 @@ GlyphReadResult read(String cards, {double score = 0.9}) => GlyphReadResult(
       boardCount: 0,
     );
 
+GlyphReadResult geo(String cards, {List<double>? aspects, List<double>? sizes, int? inView}) {
+  final cs = parseCards(cards);
+  return GlyphReadResult(
+    hero: [for (final c in cs) GlyphCard(c, 0.9, 1, confident: true)],
+    reads: const [],
+    boardCount: 0,
+    heroAspects: aspects ?? [for (final _ in cs) 1.3],
+    heroSizes: sizes ?? [for (final _ in cs) 0.05],
+    cardsInView: inView ?? cs.length,
+  );
+}
+
+/// A read with per-card geometry (GlyphReadResult.hits): (card, upright
+/// aspect, size) each, best first.
+GlyphReadResult hits(List<(String, double, double)> cs, {double score = 0.9}) {
+  final hs = [
+    for (final (c, up, size) in cs)
+      GlyphHit(parseCards(c).single, score, confident: true, size: size, aspect: 0.6, uprightAspect: up)
+  ];
+  return GlyphReadResult(
+    hero: [for (final h in hs.take(2)) GlyphCard(h.card, h.score, 1, confident: true)],
+    reads: const [],
+    boardCount: 0,
+    hits: hs,
+  );
+}
+
 void main() {
+  group('more than two cards a read (heroCardsMax 4)', () {
+    const cfg = WatchConfig(flatAspect: 0, uprightFlatAspect: 1.0, maxSizeRatio: 1.6, heroCardsMax: 4);
+    String cards(List<GlyphCard> h) => h.map((c) => cardToString(c.card)).join(' ');
+
+    test('a tilted fan keeps all four; flat or far cards are dropped', () {
+      final p = WatchPipeline(cfg);
+      // Image-axis aspect 0.6 (tilted glyphs) no longer matters.
+      expect(cards(p.heroHits(hits([('As', 1.5, 0.05), ('Kd', 1.4, 0.05), ('Qh', 1.3, 0.05), ('Jc', 1.6, 0.05)]))),
+          'As Kd Qh Jc');
+      expect(cards(p.heroHits(hits([('As', 1.5, 0.05), ('7d', 0.7, 0.05)]))), 'As', reason: 'flat along the card');
+      expect(cards(p.heroHits(hits([('As', 1.5, 0.06), ('7d', 1.5, 0.03)]))), 'As', reason: 'far: on the table');
+      expect(p.counts.boardGuarded, 2);
+    });
+
+    test('a fanned Omaha hand read whole in two frames is reported once', () {
+      final p = WatchPipeline(cfg);
+      final job = ReadJob(Uint8List(0), 0, 0, 0, 0);
+      final fan = hits([('As', 1.5, 0.05), ('Kd', 1.4, 0.05), ('Qh', 1.3, 0.05), ('Jc', 1.6, 0.05)]);
+      final got = [p.onRead(job, fan), p.onRead(ReadJob(Uint8List(0), 0, 0, 300, 0), fan)];
+      expect(got.first, isNull);
+      expect(got.last, canonicalPair(parseCards('As Kd Qh Jc')));
+      expect(p.onRead(ReadJob(Uint8List(0), 0, 0, 600, 0), fan), isNull, reason: 'reported once');
+    });
+
+    test('hold\'em pair still agreed as before', () {
+      final p = WatchPipeline(cfg);
+      final pair = hits([('As', 1.5, 0.05), ('Kd', 1.4, 0.05)], score: 0.8);
+      expect(p.onRead(ReadJob(Uint8List(0), 0, 0, 0, 0), pair), isNull);
+      expect(p.onRead(ReadJob(Uint8List(0), 0, 0, 300, 0), pair), canonicalPair(parseCards('As Kd')));
+    });
+  });
+
+  test('Omaha: frames showing 2 of 4 cards each report the 4-card hand once', () {
+    final pipe = WatchPipeline(const WatchConfig(flatAspect: 0, maxSizeRatio: 0, maxCardsInView: 0));
+    final job = ReadJob(Uint8List(0), 0, 0, 0, 0);
+    final frames = ['As Kd', 'Qh Jc', 'As Qh', 'Kd Jc', 'As Jc', 'Kd Qh', 'As Kd', 'Qh Jc'];
+    final hands = <List<int>>[];
+    for (final f in frames) {
+      final r = pipe.onRead(job, read(f));
+      if (r != null && r.length > 2) hands.add(r);
+    }
+    expect(hands, hasLength(1));
+    expect(hands.single, canonicalPair(parseCards('As Kd Qh Jc')));
+  });
+
+  group('board guards and votes', () {
+    const guarded = WatchConfig(flatAspect: 0.85, maxSizeRatio: 1.6, maxCardsInView: 2);
+    String cards(List<GlyphCard> h) => h.map((c) => cardToString(c.card)).join(' ');
+
+    test('cards lying flat on the table are not hero cards', () {
+      final p = WatchPipeline(guarded);
+      expect(cards(p.heroCards(geo('As Kd'))), 'As Kd');
+      expect(cards(p.heroCards(geo('As Kd', aspects: [0.5, 1.3]))), 'Kd');
+      expect(cards(p.heroCards(geo('As Kd', aspects: [0.5, 0.6]))), '');
+      expect(p.counts.boardGuarded, 3);
+    });
+
+    test('a far card next to a near one: the far one is dropped', () {
+      final p = WatchPipeline(guarded);
+      expect(cards(p.heroCards(geo('As Kd', sizes: [0.05, 0.06]))), 'As Kd');
+      expect(cards(p.heroCards(geo('As Kd', sizes: [0.025, 0.06]))), 'Kd');
+      expect(cards(p.heroCards(geo('As Kd', sizes: [0.06, 0.025]))), 'As');
+    });
+
+    test('more cards in view than a hand: the frame does not vote', () {
+      final p = WatchPipeline(guarded);
+      expect(p.heroCards(geo('As Kd', inView: 3)), isEmpty);
+      const off = WatchConfig(flatAspect: 0, maxSizeRatio: 0, maxCardsInView: 0);
+      expect(WatchPipeline(off).heroCards(geo('As Kd', aspects: [0.2, 0.2], inView: 5)), hasLength(2),
+          reason: 'guards off');
+    });
+
+    test('an empty frame never re-reports an old pair', () {
+      final v = PeekVoter(minAgree: 2, windowMs: 2500);
+      expect(v.add(parseCards('As Kd'), 0), isNull);
+      expect(v.add(parseCards('As Kd'), 200), isNotNull);
+      expect(v.add(const [], 400), isNull, reason: 'no card in this frame');
+      expect(v.add(parseCards('As'), 600), isNotNull, reason: 'a card of the pair: still agreed');
+    });
+
+    test('an unread new hand keeps the votes of its cards', () {
+      final v = PeekVoter(minAgree: 2, windowMs: 2500);
+      v.add(parseCards('Ts'), 0);
+      v.add(parseCards('Qd Ts'), 50);
+      v.add(parseCards('7c'), 100);
+      v.reset(keep: parseCards('Qd Ts'));
+      expect(v.add(parseCards('Qd'), 1000), canonicalPair(parseCards('Qd Ts')));
+      v.reset();
+      expect(v.add(parseCards('Qd'), 1200), isNull);
+    });
+  });
+
   group('WatchFrame', () {
     test('NV12 grey converts to grey RGBA, video range expanded', () {
       final f = frame(base: 126);

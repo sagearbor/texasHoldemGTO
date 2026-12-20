@@ -35,6 +35,7 @@
 library;
 
 import '../poker/cards.dart';
+import 'watch_certainty.dart';
 
 enum WatchAction {
   fill,
@@ -57,7 +58,15 @@ class WatchDecision {
 
   /// What [cards] replaced (correct) or closed (newHand); else null.
   final List<int>? previous;
-  const WatchDecision(this.action, this.cards, {this.previous});
+
+  /// What the camera's agreement on [cards] rested on (fill / newHand /
+  /// correct from a camera read; else null). See watch_certainty.dart.
+  final PairEvidence? evidence;
+  const WatchDecision(this.action, this.cards, {this.previous, this.evidence});
+
+  /// How sure the camera is of [cards], 0..1, UNCALIBRATED (see
+  /// [watchCertainty]); null when unknown.
+  double? get certainty => evidence?.certainty;
 
   /// True when the player should hear something.
   bool get speaks => action == WatchAction.fill || action == WatchAction.correct || action == WatchAction.newHand;
@@ -66,7 +75,7 @@ class WatchDecision {
   bool get startsHand => action == WatchAction.newHand || action == WatchAction.newHandUnread;
 
   @override
-  String toString() => '${action.name} ${prettyCards(cards)}';
+  String toString() => '${action.name} ${prettyCards(cards)}${evidence == null ? '' : ' $evidence'}';
 }
 
 /// [b] could be [a] with one card misread: one card in common, and the
@@ -82,12 +91,13 @@ bool looksLikeMisread(List<int> a, List<int> b) {
 
 /// High card first, so a pair compares equal whatever order it was read in.
 List<int> canonicalPair(List<int> pair) {
-  assert(pair.length == 2);
+  if (pair.length != 2) return [...pair]..sort((a, b) => b.compareTo(a));
   final a = pair[0], b = pair[1];
   return a >= b ? [a, b] : [b, a];
 }
 
-bool _same(List<int>? a, List<int>? b) => a != null && b != null && a[0] == b[0] && a[1] == b[1];
+bool _same(List<int>? a, List<int>? b) =>
+    a != null && b != null && a.length == b.length && a.every(b.contains);
 
 class WatchHandTracker {
   /// A different pair this soon after the current one was set replaces it.
@@ -97,6 +107,10 @@ class WatchHandTracker {
 
   List<int>? _cards;
   int _setAtMs = 0;
+
+  /// See [onRead]: a 3-4 card read sharing one card with the pair set this
+  /// recently is taken for a showdown on the table.
+  static const showdownMs = 240000;
 
   /// Card episode (cards up .. put down) in which [_cards] were set, when
   /// the caller tracks episodes.
@@ -130,9 +144,12 @@ class WatchHandTracker {
   /// it keeps one of the two cards (a misread fixed on a re-peek, the hands
   /// never left the view); otherwise it is the next hand, whatever the time.
   /// Without an episode, [correctionMs] decides.
-  WatchDecision onRead(List<int> pair, int tMs, {int? episode, int? scene}) {
+  ///
+  /// [evidence] (the camera's, for the pair) rides on the fill / newHand /
+  /// correct decision only; it never changes the decision.
+  WatchDecision onRead(List<int> pair, int tMs, {int? episode, int? scene, PairEvidence? evidence}) {
     final p = canonicalPair(pair);
-    if (p[0] == p[1]) return WatchDecision(WatchAction.ignore, p);
+    if (p.toSet().length != p.length) return WatchDecision(WatchAction.ignore, p);
     if (_vetoed.any((v) => _same(v, p))) return WatchDecision(WatchAction.ignore, p);
     final cur = _cards;
     if (cur == null) {
@@ -140,11 +157,35 @@ class WatchHandTracker {
       // missed: that hand ends here, unread.
       final missed = _partial.any((c) => !p.contains(c));
       _set(p, tMs, episode, scene);
-      return WatchDecision(missed ? WatchAction.newHand : WatchAction.fill, p);
+      return WatchDecision(missed ? WatchAction.newHand : WatchAction.fill, p, evidence: evidence);
     }
     if (_same(cur, p)) {
       _scene = scene ?? _scene;
       return WatchDecision(WatchAction.confirm, p);
+    }
+    if (p.length > 2 || cur.length > 2) {
+      // Omaha and other 3-4 card games: cards of the hand already logged
+      // confirm it; sharing two cards with it (a pair read first, then
+      // the 4) grows it; one card of a 4-card hand is a partial look.
+      final overlap = p.where(cur.contains).length;
+      if (p.every(cur.contains)) {
+        _scene = scene ?? _scene;
+        return WatchDecision(WatchAction.confirm, cur);
+      }
+      if (overlap >= 2) {
+        final union = {...cur, ...p};
+        final grown = canonicalPair(union.length <= 4 ? union.toList() : p);
+        _set(grown, tMs, episode, scene);
+        return WatchDecision(WatchAction.correct, grown, previous: cur, evidence: evidence);
+      }
+      if (cur.length > 2 && overlap == 1) return WatchDecision(WatchAction.ignore, cur);
+      // Three or four cards sharing one card with the pair logged a few
+      // minutes ago: that hand's cards laid face up among the board's (a
+      // showdown), not a new Omaha hand. (A new hand sharing a card with
+      // the last one is missed this way; a wrong hand would be worse.)
+      if (cur.length == 2 && overlap == 1 && tMs - _setAtMs <= showdownMs) {
+        return WatchDecision(WatchAction.ignore, cur);
+      }
     }
     final manual = _manualAtMs;
     if (manual != null) {
@@ -155,11 +196,11 @@ class WatchHandTracker {
         ? episode == _setEpisode || (scene != null && scene == _scene && looksLikeMisread(cur, p))
         : tMs - _setAtMs <= correctionMs) {
       _set(p, tMs, episode, scene);
-      return WatchDecision(WatchAction.correct, p, previous: cur);
+      return WatchDecision(WatchAction.correct, p, previous: cur, evidence: evidence);
     }
     _vetoed.clear();
     _set(p, tMs, episode, scene);
-    return WatchDecision(WatchAction.newHand, p, previous: cur);
+    return WatchDecision(WatchAction.newHand, p, previous: cur, evidence: evidence);
   }
 
   /// A look ended (the cards went down, or out of view) without an agreed
@@ -184,6 +225,12 @@ class WatchHandTracker {
         return WatchDecision(WatchAction.ignore, cur);
       }
       if (scene != null && scene == _scene && s.length == 1 && s.any(cur.contains)) {
+        return WatchDecision(WatchAction.ignore, cur);
+      }
+      // Still a card of this hand among the new ones, a few minutes in: the
+      // hand's cards face up next to the board's (a showdown), or a board
+      // card read with one held card; not a new deal.
+      if (s.any(cur.contains) && tMs - _setAtMs <= showdownMs) {
         return WatchDecision(WatchAction.ignore, cur);
       }
     } else if ({..._partial, ...s}.length <= 2) {
@@ -243,7 +290,7 @@ String spokenCard(int c) => '${_rankWords[cardRank(c)]} of ${_suitWords[cardSuit
 /// audible (a shorthand like "ace king suited" would hide it).
 String spokenPair(List<int> cards) {
   final p = canonicalPair(cards);
-  final s = '${spokenCard(p[0])}, ${spokenCard(p[1])}';
+  final s = p.map(spokenCard).join(', ');
   return s[0].toUpperCase() + s.substring(1);
 }
 

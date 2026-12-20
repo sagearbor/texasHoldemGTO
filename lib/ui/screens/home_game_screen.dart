@@ -20,7 +20,8 @@ import '../widgets/board_row.dart';
 import '../widgets/playing_card.dart';
 import '../widgets/story_tags.dart';
 import 'blind_clock_screen.dart';
-import 'crew_screen.dart';
+import '../app_settings.dart';
+import '../dev_mode.dart';
 import 'dashboard_screen.dart';
 import 'glossary_screen.dart';
 import 'help_screen.dart';
@@ -33,7 +34,10 @@ class HomeGameScreen extends StatelessWidget {
 
   /// When set, graded home-game misses are queued as leak drills.
   final TrainerModel? trainer;
-  const HomeGameScreen({super.key, required this.model, this.trainer});
+
+  /// Setup only: the back arrow to the Play screen ("Host a game" flow).
+  final VoidCallback? onBack;
+  const HomeGameScreen({super.key, required this.model, this.trainer, this.onBack});
 
   @override
   Widget build(BuildContext context) {
@@ -43,10 +47,13 @@ class HomeGameScreen extends StatelessWidget {
         final s = model.active;
         return Scaffold(
           appBar: AppBar(
-            title: Text(s == null ? 'Home game' : s.name),
+            leading: s == null && onBack != null
+                ? BackButton(onPressed: onBack)
+                : null,
+            title: Text(s == null ? 'Host a game' : s.name),
             actions: [
               const GlossaryButton(),
-              const HelpButton(HelpTopic.homeGame),
+              const HelpButton(HelpTopic.play),
               if (s != null) TableNightButton(session: s),
               if (s != null)
                 IconButton(
@@ -71,10 +78,25 @@ class HomeGameScreen extends StatelessWidget {
                       if (!context.mounted) return;
                       model.end();
                       // Wrapped: show tonight's recap straight away.
-                      Navigator.of(context).push(MaterialPageRoute(
+                      final nav = Navigator.of(context);
+                      final recap = MaterialPageRoute<void>(
                           fullscreenDialog: true,
                           builder: (_) =>
-                              RecapScreen(model: model, session: s)));
+                              RecapScreen(model: model, session: s));
+                      nav.push(recap);
+                      // Ended by mistake? One tap takes it back.
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        key: const Key('ended-undo'),
+                        duration: const Duration(seconds: 10),
+                        content: const Text('Game night ended'),
+                        action: SnackBarAction(
+                          label: 'Undo',
+                          onPressed: () {
+                            if (recap.isActive) nav.removeRoute(recap);
+                            model.resume(s);
+                          },
+                        ),
+                      ));
                     }
                     if (v == 'seats') showSeatsEditor(context, model);
                     if (v == 'clock') openBlindClock(context);
@@ -83,7 +105,8 @@ class HomeGameScreen extends StatelessWidget {
                   },
                   itemBuilder: (_) => [
                     const PopupMenuItem(value: 'clock', child: Text('Blind clock')),
-                    if (recordModeSupported)
+                    // A data-collection tool: developer mode only.
+                    if (recordModeSupported && DevMode.on.value)
                       const PopupMenuItem(value: 'record', child: Text('Record the table')),
                     const PopupMenuItem(value: 'radar', child: Text('Seat radar')),
                     const PopupMenuItem(
@@ -112,8 +135,12 @@ class _Setup extends StatefulWidget {
 }
 
 class _SetupState extends State<_Setup> {
-  final names =
-      TextEditingController(text: 'Me, Seat 2, Seat 3, Seat 4, Seat 5, Seat 6');
+  /// Neutral placeholders: the organizer's own app name, then "Player 2",
+  /// "Player 3"... Real names arrive when players join with their app.
+  final names = TextEditingController(text: [
+    AppSettings.playerName.value.trim().isEmpty ? 'Me' : AppSettings.playerName.value.trim(),
+    for (var i = 2; i <= 6; i++) 'Player $i',
+  ].join(', '));
   int hero = 0;
 
   /// First dealer; -1 = not known yet (tapped in the game when learning).
@@ -137,7 +164,6 @@ class _SetupState extends State<_Setup> {
     final p = players;
     if (hero >= p.length) hero = 0;
     if (button >= p.length || (!learn && button < 0)) button = learn ? -1 : 0;
-    final past = widget.model.sessions.reversed.toList();
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
       children: [
@@ -236,7 +262,7 @@ class _SetupState extends State<_Setup> {
           icon: const Icon(Icons.timer_outlined),
           label: const Text('Blind clock'),
         ),
-        if (recordModeSupported) ...[
+        if (recordModeSupported && DevMode.on.value) ...[
           const SizedBox(height: 8),
           OutlinedButton.icon(
             onPressed: () => openRecordMode(context),
@@ -244,58 +270,12 @@ class _SetupState extends State<_Setup> {
             label: const Text('Record the table'),
           ),
         ],
-        const SizedBox(height: 8),
-        const TableNightEntry(),
-        if (past.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => CrewScreen(model: widget.model))),
-            icon: const Icon(Icons.groups_outlined),
-            label: const Text('Crew & season'),
-          ),
-        ],
-        if (past.isNotEmpty) ...[
-          const SizedBox(height: 28),
-          Text('Past game nights', style: t.titleMedium),
-          for (final s in past)
-            Card(
-              child: ListTile(
-                title: Text(s.name),
-                subtitle: Text(_summary(widget.model, s)),
-                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                  TextButton(
-                    child: const Text('Recap'),
-                    onPressed: () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                            fullscreenDialog: true,
-                            builder: (_) =>
-                                RecapScreen(model: widget.model, session: s))),
-                  ),
-                  IconButton(
-                    tooltip: 'Dashboard',
-                    icon: const Icon(Icons.bar_chart),
-                    onPressed: () => Navigator.of(context).push(
-                        MaterialPageRoute(
-                            fullscreenDialog: true,
-                            builder: (_) => DashboardScreen(
-                                model: widget.model, session: s))),
-                  ),
-                ]),
-              ),
-            ),
-        ],
       ],
     );
   }
 }
 
 String _date(DateTime d) => '${d.month}/${d.day}';
-
-String _summary(HomeGameModel m, HomeSession s) {
-  final st = computeStats(s.hands, m.library);
-  return '${st.logged} hands · VPIP ${pct(st.vpipPct)} · PFR ${pct(st.pfrPct)}';
-}
 
 class _Logger extends StatefulWidget {
   final HomeGameModel model;
@@ -308,12 +288,42 @@ class _Logger extends StatefulWidget {
 }
 
 class _LoggerState extends State<_Logger> implements WatchHost {
-  List<int?> cards = [null, null];
+  List<int?> _slots = [null, null];
+
+  /// The card slots of the hand being played. Mirrored on the night
+  /// ([HomeSession.slotCards]) so End game night can log that hand.
+  List<int?> get cards => _slots;
+  set cards(List<int?> c) {
+    _slots = c;
+    widget.session.slotCards = c.contains(null) ? null : c.cast<int>();
+  }
   Facing facing = Facing.unopened;
 
   /// Watch my cards: what the camera logged this hand (kept in step with
   /// manual picks and Next hand).
   final WatchHandTracker _watch = WatchHandTracker();
+
+  @override
+  void initState() {
+    super.initState();
+    // The slots start empty: so does what End game night would log.
+    widget.session.slotCards = null;
+    autoWatchRequest.addListener(_onAutoWatch);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onAutoWatch());
+  }
+
+  @override
+  void dispose() {
+    autoWatchRequest.removeListener(_onAutoWatch);
+    super.dispose();
+  }
+
+  /// A game just started: straight into Watch, watching (Settings).
+  void _onAutoWatch() {
+    if (!autoWatchRequest.value || !mounted) return;
+    autoWatchRequest.value = false;
+    _openWatch(autoStart: true);
+  }
 
   bool get hasCards => !cards.contains(null);
   List<int>? get _cards => hasCards ? cards.cast<int>() : null;
@@ -323,10 +333,9 @@ class _LoggerState extends State<_Logger> implements WatchHost {
   /// graded miss is still queued as a drill).
   void _afterClose(int before, {bool quiet = false}) {
     final s = widget.session;
-    setState(() {
-      cards = [null, null];
-      facing = Facing.unopened;
-    });
+    cards = [null, null];
+    facing = Facing.unopened;
+    if (mounted) setState(() {});
     _watch.handClosed();
     if (s.hands.length <= before) return;
     final last = s.hands.last;
@@ -338,7 +347,7 @@ class _LoggerState extends State<_Logger> implements WatchHost {
       if (st.misses.isNotEmpty) {
         final (h, spot, _) = st.misses.first;
         widget.trainer?.addExternalMisses([(spot.id, h.hand!.index)]);
-        if (quiet) return;
+        if (quiet || !mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text('${h.hand!.name} from ${h.position}: GTO says '
               '${strategyLine(spot, h.hand!)}'),
@@ -350,7 +359,7 @@ class _LoggerState extends State<_Logger> implements WatchHost {
         ));
       }
     }
-    if (quiet) return;
+    if (quiet || !mounted) return;
     showBadgeSnack(context, widget.model.claimNewBadges());
   }
 
@@ -366,43 +375,56 @@ class _LoggerState extends State<_Logger> implements WatchHost {
   @override
   WatchHandTracker get watchTracker => _watch;
 
+  /// The night Watch acts on: the running one (the same object as
+  /// widget.session while this logger shows it).
+  HomeSession get _night => widget.model.active ?? widget.session;
+
   @override
-  int get watchHandNumber => widget.session.hands.length + 1;
+  int get watchHandNumber => _night.hands.length + 1;
 
   @override
   void watchSetCards(List<int> c) {
-    if (mounted) setState(() => cards = [c[0], c[1]]);
+    cards = [c[0], c[1]];
+    if (mounted) setState(() {});
+  }
+
+  /// Closes the hand being played from the black screen, first orbit
+  /// included (it cannot tap a dealer: [HomeGameModel.nextHandBlind]).
+  /// False when there is no night to move on.
+  bool _watchClose() {
+    final s = widget.model.active;
+    if (s == null || (!s.handInProgress && !s.learning)) return false;
+    final before = s.hands.length;
+    // Watch: an untapped hand is "not recorded" (unknown), not a fold.
+    widget.model.nextHandBlind(cards: _cards, untappedUnknown: true);
+    _afterClose(before, quiet: true);
+    return s.hands.length > before;
   }
 
   @override
   bool watchNewHand(List<int> c, {int? episode, int? scene}) {
-    if (!mounted) return false;
-    final s = widget.session;
-    // First orbit: the dealer tap closes hands (it teaches the seats), so
-    // only swap the cards in.
-    final canMove = !s.learning && s.handInProgress;
+    // Never gated on `mounted`: Watch must reach the night even if this
+    // logger was rebuilt under it (build 45 logged 0 hands that way).
     final now = DateTime.now().millisecondsSinceEpoch;
+    // Before build 41 this only swapped the cards in during the first
+    // orbit (learned seats), so no hand Watch saw there was ever logged.
+    final canMove = _watchClose();
     if (canMove) {
-      _nextHand(quiet: true);
       // _afterClose cleared the tracker; these cards start the new hand
       // (fewer than two: the hand's cards were not read).
-      if (c.length == 2) {
+      if (c.length >= 2) {
         _watch.onRead(c, now, episode: episode, scene: scene);
       } else {
         _watch.onLookEnd(c.toSet(), now);
       }
     }
-    setState(() => cards = c.length == 2 ? [c[0], c[1]] : [null, null]);
+    cards = c.length >= 2 ? [c[0], c[1]] : [null, null];
+    if (mounted) setState(() {});
     return canMove;
   }
 
   @override
-  void watchNextHand() {
-    if (!mounted) return;
-    final s = widget.session;
-    if (s.learning || !s.handInProgress) return;
-    _nextHand(quiet: true);
-  }
+  void watchNextHand() => _watchClose();
 
   @override
   Future<void> watchFixCards(BuildContext context) async {
@@ -412,7 +434,28 @@ class _LoggerState extends State<_Logger> implements WatchHost {
     _watch.manualCards(hasCards ? _cards : null, DateTime.now().millisecondsSinceEpoch);
   }
 
-  Future<void> _openWatch() => openWatchMode(context, this);
+  @override
+  PreAction? get watchPendingAction => _night.pendingAction;
+
+  @override
+  void watchSetAction(PreAction? a) => _tap(a);
+
+  @override
+  int? get watchRaiseHalves => _night.pendingRaiseHalves;
+
+  @override
+  void watchSetRaiseSize(int halves) => widget.model.setPendingRaiseSize(halves);
+
+  /// The one Camera entry: Watch my cards, with "Just one photo" inside
+  /// for Snap my cards.
+  Future<void> _openWatch({bool autoStart = false}) async {
+    final photo = await openWatchMode(context, this, offerOnePhoto: snapCardsSupported, autoStart: autoStart);
+    if (photo && mounted) await _snapCards();
+  }
+
+  /// Snap's own icon only where Watch cannot run (web); else it is inside
+  /// Camera.
+  bool get _snapIcon => snapCardsSupported && !watchModeSupported;
 
   /// Organizer, first orbit: [seat] is dealing now.
   void _dealerTap(int seat) {
@@ -522,7 +565,9 @@ class _LoggerState extends State<_Logger> implements WatchHost {
           child: ActionPad(
             pending: s.pendingAction,
             skipped: s.pendingSkip,
+            raiseHalves: s.pendingRaiseHalves,
             onAction: _tap,
+            onRaiseSize: widget.model.setPendingRaiseSize,
             onNext: s.learning ? null : _nextHand,
           ),
         ),
@@ -608,7 +653,7 @@ class _LoggerState extends State<_Logger> implements WatchHost {
                   ]),
                   const SizedBox(height: 14),
                   Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    if (snapCardsSupported) const SizedBox(width: 56),
+                    if (_snapIcon) const SizedBox(width: 56),
                     // Without Semantics the card slots were invisible to screen
                     // readers (a bare GestureDetector has no tap action).
                     Semantics(
@@ -624,7 +669,7 @@ class _LoggerState extends State<_Logger> implements WatchHost {
                         ]),
                       ),
                     ),
-                    if (snapCardsSupported)
+                    if (_snapIcon)
                       SizedBox(
                         width: 56,
                         child:
@@ -652,8 +697,8 @@ class _LoggerState extends State<_Logger> implements WatchHost {
                       child: TextButton.icon(
                         key: const Key('watch-my-cards'),
                         onPressed: _openWatch,
-                        icon: const Icon(Icons.visibility_outlined, size: 18),
-                        label: const Text('Watch my cards (beta)'),
+                        icon: const Icon(Icons.photo_camera_outlined, size: 18),
+                        label: const Text('Camera'),
                       ),
                     ),
                   const SizedBox(height: 14),
@@ -807,8 +852,8 @@ class _Organizer extends StatelessWidget {
         ),
         const SizedBox(height: 4),
         Text(
-          '${s.players[s.buttonSeat]} is dealing · next: $next. '
-          'Organizer taps once per hand; untouched hands count as folds.',
+          // The how-to is in Help (Play); here only who deals.
+          '${s.players[s.buttonSeat]} is dealing · next: $next',
           style: t.bodySmall,
           textAlign: TextAlign.center,
         ),

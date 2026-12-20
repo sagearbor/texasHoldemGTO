@@ -38,6 +38,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../poker/cards.dart';
+import 'corner_detector.dart';
 import 'glyph_cnn.dart';
 
 // ---------------------------------------------------------------- constants
@@ -53,6 +54,24 @@ int _redInkSMin = _redSMin; // red-ink pixel mask
 int _redPureSMin = _redSMin + 30; // a red glyph's median saturation
 int _redInkVMax = 256; // warm light: lit skin is as orange as red ink, but brighter
 double _ringPaperMin = 0.5; // share of a glyph's surroundings that must be card stock
+/// Diagnostics (tool/watch_stills.dart --debug): when set, the glyph finder
+/// notes why each candidate blob was kept or dropped, and hands over its
+/// paper / red / dark masks. Null in the app.
+List<String>? glyphDebugSink;
+void Function(Uint8List paper, Uint8List red, Uint8List dark, Uint8List g, int w, int h)? glyphDebugMasks;
+
+/// Diagnostics / training data (tool/watch_stills.dart --crops): every
+/// rank -> suit blob pair the CNN looks at, with both 32x32 crops (rank
+/// upright), the ink colour, where the rank glyph is (fractions of the
+/// image) and its size (over the short side). Null in the app.
+void Function(Uint8List rankCrop, Uint8List suitCrop, bool red, double x, double y, double size)? glyphDebugPairs;
+/// Lab-only overrides of reader constants (tool/watch_stills.dart --tune
+/// key=value,...). Empty in the app.
+final Map<String, double> glyphTune = {};
+double _tune(String k, double def) => glyphTune[k] ?? def;
+
+double _maxGlyphFrac = 0.14; // largest glyph over the short side (readGlyphs maxGlyphFrac)
+bool _looseInk = false; // pale red / reddish black glyphs (readGlyphs looseInk)
 int? _maxBlobs; // keep only this many glyph blobs (the most paper-ringed)
 
 const int _paperVMin = 90;
@@ -63,14 +82,37 @@ const List<int> _suitRotSearch = [-30, -20, -10, 0, 10, 20, 30];
 const double _rotPenalty = 0.002; // per degree
 const double _scoreMin = 0.45;
 
+/// Smallest hero glyph over the view's short side (CNN reader). 0.010
+/// read 2 more clear cards of 414 on the Nov 5 stills but cost 40% more
+/// reader time (more blobs, more CNN calls): kept at 0.016.
+const double _heroMinGlyphFrac = 0.016;
+
+/// A rank glyph may be this many times its suit's size (2.2 before the Nov
+/// 5 game night: decks with a small suit under a big rank never paired).
+const double _rankSuitMaxRatio = 3.5;
+
+/// ... and its suit's centre up to this many rank heights away.
+const double _rankSuitMaxDist = 1.6;
+
 /// Template-matching hero reads at or above this score count as "confident".
 const double glyphConfidentScore = 0.65;
 
 /// CNN hero reads (P(rank) * P(suit)) at or above this count as "confident".
 const double glyphCnnConfidentScore = 0.5;
 
+/// GlyphReadResult.hits keeps at most this many distinct cards.
+const int glyphMaxHits = 6;
+
 /// CNN reads below this are dropped.
 const double _cnnScoreMin = 0.25;
+
+/// Corner-detector reads (corner_detector.dart, heat x P(rank) x P(suit))
+/// at or above this are confident; the score is mapped so this lands on
+/// [glyphCnnConfidentScore] (the pipeline's single bar for both readers).
+double cornerConfidentScore = 0.5;
+
+/// Corner-detector reads below this are dropped.
+const double _cornerScoreMin = 0.15;
 
 /// Test-time rotations (degrees) for the CNN crops.
 const List<double> _cnnTta = [0, -25, 25];
@@ -186,6 +228,35 @@ class GlyphCard {
   String toString() => '${cardToString(card)} ${score.toStringAsFixed(2)}';
 }
 
+/// One distinct card a read found, at its best corner index, with where
+/// and how that index lies (for the board guards and diagnostics).
+class GlyphHit {
+  final int card;
+  final double score;
+  final bool confident;
+
+  /// Glyph size over the frame's short side.
+  final double size;
+
+  /// Rank glyph height over width in image axes, and along the card's own
+  /// axes (tilt-independent), and the card's tilt in degrees (0 upright).
+  final double aspect, uprightAspect, angle;
+
+  /// Rank glyph centre over the image width and height (0..1).
+  final double x, y;
+  const GlyphHit(this.card, this.score,
+      {required this.confident,
+      this.size = 0,
+      this.aspect = 1,
+      this.uprightAspect = 1,
+      this.angle = 0,
+      this.x = 0.5,
+      this.y = 0.5});
+
+  @override
+  String toString() => '${cardToString(card)} ${score.toStringAsFixed(2)}';
+}
+
 class GlyphReadResult {
   /// Up to two hero-card candidates, best first.
   final List<GlyphCard> hero;
@@ -202,13 +273,55 @@ class GlyphReadResult {
   /// Stage timings in milliseconds.
   final Map<String, int> timingMs;
 
+  /// How far apart the two hero cards' nearest corner indices are, in
+  /// glyph sizes (null unless two were read). Diagnostics only: held pairs
+  /// span 1.6..5.8 on the owner's footage, which side-by-side cards on the
+  /// table can match.
+  final double? heroSpread;
+
+  /// Each hero card's glyph size over the frame's short side (same order
+  /// as [hero]). Two held cards are about the same size (ratio <= 1.34 on
+  /// the owner's footage); a card on the table beyond the hand is smaller.
+  final List<double> heroSizes;
+
+  /// Larger hero glyph size over the smaller (null unless two were read).
+  double? get heroSizeRatio => heroSizes.length == 2
+      ? math.max(heroSizes[0], heroSizes[1]) / math.min(heroSizes[0], heroSizes[1])
+      : null;
+
+  /// Mean hero glyph size over the frame's short side.
+  double? get heroSize => heroSizes.isEmpty ? null : heroSizes.reduce((a, b) => a + b) / heroSizes.length;
+
+  /// Each hero card's rank glyph, height over width in the upright crop
+  /// (same order as [hero]). A card lying on the table, seen from a phone
+  /// propped low, is squashed top to bottom (well under 1); one held up to
+  /// peek is not (1.04 and up on the owner's footage).
+  final List<double> heroAspects;
+
+  /// Different cards read confidently in this frame (two held cards: 2).
+  final int cardsInView;
+
+  /// Where each hero card's best corner index is: rank glyph centre over
+  /// the image width and height (0..1), same order as [hero].
+  final List<(double, double)> heroAt;
+
+  /// Every distinct card read (confident or not), best first, at most
+  /// [glyphMaxHits]: a 4-card Omaha hand shows more than [hero]'s two.
+  final List<GlyphHit> hits;
+
   const GlyphReadResult({
+    this.hits = const [],
     required this.hero,
     required this.reads,
     required this.boardCount,
     this.workWidth = 0,
     this.workHeight = 0,
     this.timingMs = const {},
+    this.heroSpread,
+    this.heroSizes = const [],
+    this.heroAspects = const [],
+    this.cardsInView = 0,
+    this.heroAt = const [],
   });
 
   static const empty = GlyphReadResult(hero: [], reads: [], boardCount: 0);
@@ -286,8 +399,13 @@ GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
     bool warmLight = false,
     double ringPaperMin = 0.5,
     int? maxBlobs,
-    bool findBoard = true}) {
-  if (templates == null && cnn == null) throw ArgumentError('templates or cnn required');
+    bool findBoard = true,
+    bool looseInk = false,
+    bool coarsePass = false,
+    double maxGlyphFrac = 0.14,
+    CornerDetector? corners,
+    bool cornersOnly = false}) {
+  if (templates == null && cnn == null && corners == null) throw ArgumentError('templates, cnn or corners required');
   _paperSMax = warmLight ? 100 : _paperSMaxDefault;
   _redHueMax = warmLight ? 14 : 8;
   _redInkSMin = warmLight ? 90 : _redSMin;
@@ -295,6 +413,8 @@ GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
   _redInkVMax = warmLight ? 165 : 256;
   _ringPaperMin = ringPaperMin;
   _maxBlobs = maxBlobs;
+  _looseInk = looseInk;
+  _maxGlyphFrac = maxGlyphFrac;
   final sw = Stopwatch()..start();
   final timing = <String, int>{};
   final img = _Planes.fromRgba(rgba, width, height, targetShortSide);
@@ -308,8 +428,40 @@ GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
   t0 = sw.elapsedMilliseconds;
   final List<_Read> reads;
   final List<GlyphCard> hero;
-  if (cnn != null) {
-    reads = _readIndicesCnn(img, hsv, cnn, board, tta ? _cnnTta : const [0], timing);
+  if (corners != null && (cornersOnly || cnn == null)) {
+    reads = _cornerReads(corners, rgba, width, height, img, scaleShortSide, timing);
+    hero = _heroFromCnnReads(reads);
+  } else if (cnn != null) {
+    final fine = _readIndicesCnn(img, hsv, cnn, board, tta ? _cnnTta : const [0], timing);
+    final fineCards = {for (final r in fine) if (r.score >= glyphCnnConfidentScore) r.card};
+    // Only when the fine pass found fewer than two cards: glyphs of one
+    // hand are all about one size, so two read finely means a third or
+    // fourth would read finely too.
+    if (coarsePass && fineCards.length < 2 && board.isEmpty && math.min(img.w, img.h) >= 160) {
+      // Cards close to the lens: indices of 7-28% of the view, whose thick
+      // strokes the fine pass sees only as outlines. The same finder on a
+      // half-size copy judged against the full-size view sees them at the
+      // sizes it was tuned for, at a quarter of the cost.
+      final t1 = sw.elapsedMilliseconds;
+      final half = _Planes.half(img)..sRef = img.s;
+      final st = <String, int>{};
+      final big = _readIndicesCnn(half, _Hsv(half), cnn, const [], tta ? _cnnTta : const [0], st);
+      timing['coarse'] = sw.elapsedMilliseconds - t1;
+      timing['nBlobs'] = (timing['nBlobs'] ?? 0) + (st['nBlobs'] ?? 0);
+      timing['cnnCalls'] = (timing['cnnCalls'] ?? 0) + (st['cnnCalls'] ?? 0);
+      reads = [
+        ...fine,
+        for (final r in big)
+          _Read(r.card, r.score, r.i, r.j, r.md * 2, r.x * 2 + 0.5, r.y * 2 + 0.5, r.aspect, r.uprightAspect, r.angle)
+      ]..sort((x, y) => y.score.compareTo(x.score));
+    } else {
+      reads = fine;
+    }
+    if (corners != null) {
+      reads
+        ..addAll(_cornerReads(corners, rgba, width, height, img, scaleShortSide, timing))
+        ..sort((x, y) => y.score.compareTo(x.score));
+    }
     hero = _heroFromCnnReads(reads);
   } else {
     reads = _readIndices(img, hsv, templates!, board);
@@ -317,12 +469,51 @@ GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
   }
   timing['hero'] = sw.elapsedMilliseconds - t0;
   timing['total'] = sw.elapsedMilliseconds;
+  final conf = cnn != null || corners != null ? glyphCnnConfidentScore : glyphConfidentScore;
+  double? spread;
+  if (hero.length == 2) {
+    final a = [for (final r in reads) if (r.card == hero[0].card) r];
+    final b = [for (final r in reads) if (r.card == hero[1].card) r];
+    var best = double.infinity;
+    for (final p in a) {
+      for (final q in b) {
+        final d = math.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)) / ((p.md + q.md) / 2);
+        if (d < best) best = d;
+      }
+    }
+    spread = best;
+  }
+  final hits = <GlyphHit>[];
+  for (final r in reads) {
+    if (hits.length >= glyphMaxHits) break;
+    if (hits.any((h) => h.card == r.card)) continue;
+    hits.add(GlyphHit(r.card, r.score,
+        confident: r.score >= conf,
+        size: r.md / img.s,
+        aspect: r.aspect,
+        uprightAspect: r.uprightAspect,
+        angle: r.angle,
+        x: r.x / img.w,
+        y: r.y / img.h));
+  }
   return GlyphReadResult(
+    hits: hits,
+    heroSpread: spread,
+    heroSizes: [for (final c in hero) reads.firstWhere((r) => r.card == c.card).md / img.s],
+    heroAspects: [for (final c in hero) reads.firstWhere((r) => r.card == c.card).aspect],
+    heroAt: [
+      for (final c in hero)
+        () {
+          final r = reads.firstWhere((r) => r.card == c.card);
+          return (r.x / img.w, r.y / img.h);
+        }()
+    ],
+    cardsInView: {for (final r in reads) if (r.score >= conf) r.card}.length,
     hero: hero,
     reads: [
       for (final r in reads)
         GlyphCard(r.card, r.score, 1,
-            confident: r.score >= (cnn != null ? glyphCnnConfidentScore : glyphConfidentScore))
+            confident: r.score >= conf)
     ],
     boardCount: board.length,
     workWidth: img.w,
@@ -343,6 +534,24 @@ class _Planes {
   /// against the whole view, as the thresholds were tuned.
   int get s => sRef ?? math.min(w, h);
   int? sRef;
+
+  /// 2x2 box-averaged copy (odd last row / column dropped).
+  factory _Planes.half(_Planes p) {
+    final w = p.w ~/ 2, h = p.h ~/ 2;
+    Uint8List down(Uint8List src) {
+      final out = Uint8List(w * h);
+      for (var y = 0; y < h; y++) {
+        final r0 = 2 * y * p.w, r1 = r0 + p.w;
+        for (var x = 0; x < w; x++) {
+          final c = 2 * x;
+          out[y * w + x] = (src[r0 + c] + src[r0 + c + 1] + src[r1 + c] + src[r1 + c + 1] + 2) >> 2;
+        }
+      }
+      return out;
+    }
+
+    return _Planes(w, h, down(p.r), down(p.g), down(p.b));
+  }
 
   factory _Planes.fromRgba(Uint8List rgba, int width, int height, int targetShort) {
     final short = math.min(width, height);
@@ -844,13 +1053,43 @@ class _Blob {
 
   /// Share of the surroundings that is card stock (how "on a card" it is).
   double ring = 1;
+
   _Blob(this.x, this.y, this.w, this.h, this.cx, this.cy, this.md, this.red, this.mask);
 }
 
 class _Read {
   final int card, i, j;
   final double score, md;
-  _Read(this.card, this.score, this.i, this.j, this.md);
+
+  /// Centre of the rank glyph (working-image pixels) and its height over
+  /// its width.
+  final double x, y, aspect;
+
+  /// The rank glyph's height over its width measured along the card's own
+  /// axes (rank -> suit is "down"), so a card tilted in the hand reads the
+  /// same as an upright one; and that axis' angle in degrees (0 = the
+  /// suit straight below the rank, positive = turned clockwise).
+  final double uprightAspect, angle;
+  _Read(this.card, this.score, this.i, this.j, this.md,
+      [this.x = 0, this.y = 0, this.aspect = 1, this.uprightAspect = 1, this.angle = 0]);
+}
+
+/// [b]'s glyph pixels: extent along ([ux], [uy]) over the extent across it.
+double _alongAcross(_Blob b, double ux, double uy) {
+  var a0 = double.infinity, a1 = -double.infinity, c0 = double.infinity, c1 = -double.infinity;
+  for (var y = 0; y < b.h; y++) {
+    for (var x = 0; x < b.w; x++) {
+      if (b.mask[y * b.w + x] == 0) continue;
+      final dx = x + 0.5, dy = y + 0.5;
+      final a = dx * ux + dy * uy, c = -dx * uy + dy * ux;
+      if (a < a0) a0 = a;
+      if (a > a1) a1 = a;
+      if (c < c0) c0 = c;
+      if (c > c1) c1 = c;
+    }
+  }
+  if (a1 < a0) return 1;
+  return (a1 - a0 + 1) / (c1 - c0 + 1);
 }
 
 List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, double maxFrac = 0.14}) {
@@ -893,6 +1132,7 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
       if (hsv.minc[q] <= mean.round() - 18) darkM[q] = 1;
     }
   }
+  glyphDebugMasks?.call(paper, redM, darkM, img.g, w, h);
   final labels = Int32List(n);
   final stack = Int32List(n);
   final redComps = _components(redM, w, h, labels, 1, conn8: true, stack: stack);
@@ -905,8 +1145,15 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
     final lab = ci + 1;
     final bw = c.bw, bh = c.bh;
     final md = math.max(bw, bh);
-    if (md < lo || md > hi) continue;
-    if (c.area < 0.12 * bw * bh || math.min(bw, bh) < 0.12 * md) continue;
+    final dbg = glyphDebugSink != null && md >= lo * 0.7 && md <= hi;
+    if (md < lo || md > hi) {
+      if (dbg) glyphDebugSink!.add('size md$md lo${lo.toStringAsFixed(1)} @${c.cx.round()},${c.cy.round()}');
+      continue;
+    }
+    if (c.area < 0.12 * bw * bh || math.min(bw, bh) < 0.12 * md) {
+      if (dbg) glyphDebugSink!.add('shape @${c.cx.round()},${c.cy.round()} ${bw}x$bh');
+      continue;
+    }
     final pad = (md * 0.3).toInt() + 2;
     final x0 = math.max(0, c.minX - pad), y0 = math.max(0, c.minY - pad);
     final x1 = math.min(w, c.maxX + 1 + pad), y1 = math.min(h, c.maxY + 1 + pad);
@@ -924,7 +1171,10 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
         }
       }
     }
-    if (ringN == 0 || ringPaper / ringN < _ringPaperMin) continue;
+    if (ringN == 0 || ringPaper / ringN < _ringPaperMin) {
+      if (dbg) glyphDebugSink!.add('ring ${(ringPaper / math.max(1, ringN)).toStringAsFixed(2)} @${c.cx.round()},${c.cy.round()} ${bw}x$bh');
+      continue;
+    }
     final hs = <int>[], ss = <int>[], vs = <int>[];
     final mask = Float64List(bw * bh);
     for (var y = c.minY; y <= c.maxY; y++) {
@@ -941,9 +1191,24 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
     final hue = _median(hs), sat = _median(ss), val = _median(vs);
     // Ink purity: clearly dark (black) or saturated pure red.
     final isRed = (hue <= _redHueMax - 1 || hue >= 168) && sat > _redPureSMin;
-    final isBlack = val < 0.5 * paperV && !isRed;
-    if (!(isRed || isBlack)) continue;
-    blobs.add(_Blob(c.minX, c.minY, bw, bh, c.cx, c.cy, md.toDouble(), isRed, mask)..ring = ringPaper / ringN);
+    var isBlack = val < 0.5 * paperV && !isRed;
+    var red = isRed;
+    if (_looseInk) {
+      if (isRed && val < 0.45 * paperV) {
+        // "Red" as dark as black ink: black ink under warm light.
+        red = false;
+        isBlack = true;
+      } else if (!isRed && !isBlack && hue >= 155 && sat >= 40 && val < 0.85 * paperV) {
+        // Pale red: soft focus, a dark maroon red, dim light.
+        red = true;
+      }
+    }
+    if (!(red || isBlack)) {
+      if (dbg) glyphDebugSink!.add('ink h$hue s$sat v$val pv$paperV @${c.cx.round()},${c.cy.round()} ${bw}x$bh');
+      continue;
+    }
+    glyphDebugSink?.add('BLOB ${red ? 'red' : 'blk'} @${c.cx.round()},${c.cy.round()} ${bw}x$bh ring${(ringPaper / ringN).toStringAsFixed(2)}');
+    blobs.add(_Blob(c.minX, c.minY, bw, bh, c.cx, c.cy, md.toDouble(), red, mask)..ring = ringPaper / ringN);
   }
   return blobs;
 }
@@ -1107,7 +1372,7 @@ List<_Read> _readIndices(_Planes img, _Hsv hsv, GlyphTemplates t, List<_Rect> bo
       }
       final sb = _best(agg);
       if (sb == null) continue;
-      cands.add(_Read(makeCard(rb.$1, sb.$1), 0.5 * (rb.$2 + sb.$2), i, j, meanMd));
+      cands.add(_Read(makeCard(rb.$1, sb.$1), 0.5 * (rb.$2 + sb.$2), i, j, meanMd, a.cx, a.cy, a.h / a.w));
     }
   }
   cands.sort((x, y) => y.score.compareTo(x.score));
@@ -1148,7 +1413,7 @@ List<GlyphCard> _heroFromReads(List<_Read> reads) {
 
 List<_Blob> _heroBlobs(_Planes img, _Hsv hsv, List<_Rect> board) {
   final out = [
-    for (final b in _findGlyphBlobs(img, hsv))
+    for (final b in _findGlyphBlobs(img, hsv, minFrac: _tune('minFrac', _heroMinGlyphFrac), maxFrac: _maxGlyphFrac))
       if (!board.any((r) => r.contains(b.cx, b.cy, 2.2))) b
   ];
   // Cost cap (Watch my cards): only the blobs most surrounded by card stock.
@@ -1244,6 +1509,7 @@ List<_Read> _readIndicesCnn(
   stats['nBlobs'] = blobs.length;
   var calls = 0;
   final reads = <_Read>[];
+  final rankCache = <int, Float32List>{}, suitCache = <int, Float32List>{};
   for (var i = 0; i < blobs.length; i++) {
     final a = blobs[i];
     for (var j = 0; j < blobs.length; j++) {
@@ -1251,28 +1517,51 @@ List<_Read> _readIndicesCnn(
       final b = blobs[j];
       if (a.red != b.red) continue;
       final ratio = a.md / b.md;
-      if (!(ratio > 0.55 && ratio < 2.2)) continue;
+      if (!(ratio > 0.55 && ratio < _tune('ratioMax', _rankSuitMaxRatio))) continue;
       final dx = b.cx - a.cx, dy = b.cy - a.cy;
       final dist = math.sqrt(dx * dx + dy * dy);
       final meanMd = (a.md + b.md) / 2;
-      if (!(dist > 0.55 * meanMd && dist < 1.9 * meanMd)) continue;
+      // The suit sits about one glyph from the rank, judged on the two
+      // glyphs' mean size; a suit printed much smaller than its rank (some
+      // decks, close to the lens) on the rank's own size instead (game
+      // night, Nov 5: a third of the clear indices never paired before).
+      final small = ratio > 2.2;
+      final rd = _tune('rankDist', _rankSuitMaxDist);
+      if (small ? !(dist > 0.5 * a.md && dist < rd * a.md) : !(dist > 0.55 * meanMd && dist < 1.9 * meanMd)) continue;
       final ux = dx / dist, uy = dy / dist;
-      final pr = _ttaProbs(cnn, img, a, ux, uy, tta);
-      calls += tta.length;
+      // A glyph turned to (nearly) the same angle for another partner
+      // looks the same to the CNN: reuse its answer (half the calls).
+      final bucket = ((math.atan2(uy, ux) * 180 / math.pi + 360) / 15).round() % 24;
+      final rankKey = i * 24 + bucket;
+      final cached = rankCache[rankKey];
+      final pr = cached ?? _ttaProbs(cnn, img, a, ux, uy, tta);
+      if (cached == null) {
+        rankCache[rankKey] = pr;
+        calls += tta.length;
+      }
+      glyphDebugPairs?.call(_cnnCrop(img, a, ux, uy, 0), _cnnCrop(img, b, ux, uy, 0), a.red, a.cx / img.w,
+          a.cy / img.h, a.md / img.s);
       var r = 0;
       for (var k = 1; k < 13; k++) {
         if (pr[k] > pr[r]) r = k;
       }
       // score = P(rank) * P(suit) <= P(rank): skip the suit crops (half the
       // CNN work; Watch my cards runs this several times a second).
+      glyphDebugSink?.add('pair ${a.cx.round()},${a.cy.round()}->${b.cx.round()},${b.cy.round()} rank ${'23456789TJQKA'[r]} ${pr[r].toStringAsFixed(2)}');
       if (pr[r] < _cnnScoreMin) continue;
-      final ps = _ttaProbs(cnn, img, b, ux, uy, tta);
-      calls += tta.length;
+      final suitKey = j * 24 + bucket;
+      final cachedSuit = suitCache[suitKey];
+      final ps = cachedSuit ?? _ttaProbs(cnn, img, b, ux, uy, tta);
+      if (cachedSuit == null) {
+        suitCache[suitKey] = ps;
+        calls += tta.length;
+      }
       final allowed = a.red ? _redSuits : _blackSuits;
       final su = ps[glyphCnnSuit0 + allowed[0]] >= ps[glyphCnnSuit0 + allowed[1]] ? allowed[0] : allowed[1];
       final score = pr[r] * ps[glyphCnnSuit0 + su];
       if (score < _cnnScoreMin) continue;
-      reads.add(_Read(makeCard(r, su), score, i, j, meanMd));
+      reads.add(_Read(makeCard(r, su), score, i, j, meanMd, a.cx, a.cy, a.h / a.w, _alongAcross(a, ux, uy),
+          math.atan2(-ux, uy) * 180 / math.pi));
     }
   }
   stats['cnnCalls'] = calls;
@@ -1291,6 +1580,36 @@ List<GlyphCard> _heroFromCnnReads(List<_Read> reads) {
     if (out.any((c) => c.card == r.card)) continue;
     out.add(GlyphCard(r.card, r.score, votes[r.card]!, confident: r.score >= glyphCnnConfidentScore));
     if (out.length == 2) break;
+  }
+  return out;
+}
+
+/// The corner detector's reads as glyph reads in [img]'s pixels: score
+/// mapped so [cornerConfidentScore] becomes [glyphCnnConfidentScore], the
+/// rank glyph taken as the top half of the rank+suit box (centre a fifth
+/// of the box above the box centre, size half its height), its aspect
+/// along the card's axes from the box over 1.3 (held cards' boxes read
+/// 1.7 and up, 5th percentile, on the Nov 5 stills, so 1.3 and up; a card
+/// flat on the table, seen low, is squashed top to bottom and reads under
+/// 1, as the board guard wants. 1.6 dropped 18 of 125 right reads).
+List<_Read> _cornerReads(CornerDetector det, Uint8List rgba, int width, int height, _Planes img,
+    int? scaleShortSide, Map<String, int> timing) {
+  final frameScale = (scaleShortSide ?? math.min(width, height)) / 720.0;
+  final k = img.w / width;
+  final t = <String, int>{};
+  final found = det.read(rgba, width, height, frameScale: frameScale, timing: t);
+  timing['corner'] = t['cornerTotal'] ?? 0;
+  timing['cornerPeaks'] = t['cornerPeaks'] ?? 0;
+  final thr = cornerConfidentScore, base = glyphCnnConfidentScore;
+  final out = <_Read>[];
+  for (final c in found) {
+    if (c.score < _cornerScoreMin) continue;
+    final s = c.score >= thr ? base + (1 - base) * (c.score - thr) / (1 - thr) : base * c.score / thr;
+    final ux = math.sin(c.angle), uy = -math.cos(c.angle);
+    final rh = 0.5 * c.h, rw = c.w;
+    final ih = (rh * uy).abs() + (rw * ux).abs(), iw = (rh * ux).abs() + (rw * uy).abs();
+    out.add(_Read(c.card, s, -1, -1, rh * k, (c.x + ux * 0.2 * c.h) * k, (c.y + uy * 0.2 * c.h) * k,
+        ih / math.max(iw, 1e-6), (c.h / math.max(c.w, 1e-6)) / _tune('cornerAspect', 1.3), c.angle * 180 / math.pi));
   }
   return out;
 }

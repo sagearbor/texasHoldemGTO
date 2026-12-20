@@ -50,8 +50,10 @@ enum EventKind {
   play,
 
   /// Your own hole cards `{e, c, done?}`. The cloud log only ever gets
-  /// `{e}` ("had cards"): the cards themselves go to a separate card
-  /// document after the hand is over (cloud_logs.dart). [done] = the hand
+  /// `{e}` ("had cards") or `{e, local}` (the default: the cards never
+  /// leave the phone). With Settings → Advanced / Developer "Send my cards
+  /// to the cloud" on, the cards go to a separate card document 20 minutes
+  /// later (cloud_logs.dart). [done] = the hand
   /// is known to be over (the organizer's own hands), so they may go now.
   cards,
 
@@ -115,6 +117,11 @@ enum EventKind {
   /// org?, orgDev?}` (RadarConfig): one per change, so the TV and the
   /// offline analysis know the seat count over time.
   radar,
+
+  /// The organizer took back End game night `{}` (History → Resume, or
+  /// Undo): cancels the `end` before it. Older builds skip it (unknown
+  /// kind).
+  resume,
 }
 
 EventKind? eventKindFromName(Object? n) {

@@ -14,7 +14,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../sync/night_events.dart' show codeAlphabet;
 import '../sync/table_night_service.dart';
 import '../ui/app_settings.dart';
-import '../ui/screens/settings_screen.dart' show editPlayerName;
+import '../ui/dev_mode.dart';
+import '../ui/player_name.dart' show askPlayerName;
 import '../ui/screens/table_night_screen.dart' show PlayerPadScreen;
 import '../ui/theme.dart';
 import 'ble_payload.dart';
@@ -150,7 +151,7 @@ Future<String> _joinName(BuildContext context) async {
     if (neutral != null) return neutral;
   } catch (_) {}
   if (context.mounted) {
-    final n = await editPlayerName(context, title: 'Your name for the table (once)');
+    final n = await askPlayerName(context);
     if (n != null && n.isNotEmpty) return n;
   }
   final r = math.Random();
@@ -161,14 +162,14 @@ Future<String> _joinName(BuildContext context) async {
   return neutral;
 }
 
-/// One tap: join with the remembered name, sharing on (the product
-/// default, switchable on the pad), then the optional calibration and the
-/// player pad.
+/// One tap: join with the remembered name, private (a joiner's cards and
+/// hands stay on the phone; "Share my hands with the table" is under
+/// Advanced on the pad), then the optional calibration and the player pad.
 Future<void> joinNearbyGame(BuildContext context, NearbyGame g) async {
   final name = await _joinName(context);
   if (!context.mounted) return;
   try {
-    await _tn.join(g.ticket, name: name, scannedAtMs: DateTime.now().millisecondsSinceEpoch, sharing: true);
+    await _tn.join(g.ticket, name: name, scannedAtMs: DateTime.now().millisecondsSinceEpoch, sharing: false);
   } catch (e) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not join ($e)')));
@@ -185,7 +186,9 @@ Future<void> joinNearbyGame(BuildContext context, NearbyGame g) async {
 
 /// "Where are you sitting?" for the seating experiment: tap a spot on the
 /// table, host at the bottom. Clearly optional; logged with the time.
+/// Developer mode only: players are never asked where they sit.
 Future<void> showSeatCalibration(BuildContext context) async {
+  if (!DevMode.on.value) return;
   final picked = await showModalBottomSheet<Offset>(
     context: context,
     isScrollControlled: true,
@@ -304,7 +307,7 @@ class NearbyHostTile extends StatelessWidget {
           Expanded(
             child: Text(
                 on
-                    ? 'Phones nearby with Felt Notes open see "Nearby game" and join with one tap.'
+                    ? 'Phones nearby with Felt Notes open on Play see this game and join with one tap.'
                     : (_near.poweredOn ? 'This phone cannot advertise over Bluetooth.' : 'Bluetooth is off.'),
                 style: t.bodySmall),
           ),
@@ -316,8 +319,9 @@ class NearbyHostTile extends StatelessWidget {
 
 /// Android phones with UWB hardware only, once in a game with Bluetooth
 /// allowed: explain, then ask for the UWB permission. Everyone else: no
-/// prompt, nothing happens.
+/// prompt, nothing happens. Developer mode only (seating experiment).
 Future<void> maybeAskUwb(BuildContext context) async {
+  if (!DevMode.on.value) return;
   if (kIsWeb || !Platform.isAndroid || !_near.allowed) return;
   try {
     final c = await AndroidUwb().ensurePermission(() async {

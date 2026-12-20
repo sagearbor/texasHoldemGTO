@@ -14,14 +14,21 @@
 /// phone.
 ///
 /// What leaves the phone ([cloudEvents], [releasedCards]):
-///   * sharing off: only the join (name), the sharing switch and leaving,
-///     plus the organizer's table bookkeeping (seats, hand starts, board,
-///     blind clock) so the TV still runs. No taps, no cards.
-///   * sharing on: taps as they happen; the log says only "had cards"; the
-///     cards themselves go to a card document once the hand is over (a later
-///     entry exists, the organizer closed it, or [cardHoldMs] passed), and
-///     the rules keep that document unreadable for another
-///     [serverCardHoldMs] after it arrives.
+///   * always: the join (name), the sharing switches and leaving, plus the
+///     organizer's table bookkeeping (seats, hand starts, board, blind
+///     clock) so the TV still runs.
+///   * seat-finding signals ([seatSignals]: Bluetooth readings, the phone
+///     model, the "where are you sitting" tap): ON by default, their own
+///     switch. They say who sits near whom, nothing about cards.
+///   * hand sharing off (the default): no taps, no cards.
+///   * sharing on: taps as they happen; the log says only "had cards".
+///   * hole cards never leave the phone unless [cardsLeavePhone] says so
+///     (Settings → Advanced / Developer, "Send my cards to the cloud", off
+///     by default) AND sharing is on. Then they go to a card document
+///     [cardHoldMs] after they were read, whatever the phone thinks about
+///     the hand being over (a misread re-peek can look like a new hand), and
+///     the rules keep that document unreadable for [serverCardHoldMs] after
+///     it arrives.
 library;
 
 import 'dart:async';
@@ -35,13 +42,19 @@ const partSize = 400;
 
 int partOf(int seq) => (seq - 1) ~/ partSize;
 
-/// A phone keeps its cards for an entry at least this long before they go
-/// up, unless it knows the hand is over sooner.
-const cardHoldMs = 6 * 60000;
+/// A phone keeps its cards for an entry this long before they go up. No
+/// early release: no hand outlasts it, so no live hand can leak.
+const cardHoldMs = 20 * 60000;
 
 /// firestore.rules: nobody may read a card document until this long after
 /// it was written (server time). Keep in step with the rules.
-const serverCardHoldMs = 2 * 60000;
+const serverCardHoldMs = 20 * 60000;
+
+/// Whether this phone's hole cards may go to the cloud at all (besides hand
+/// sharing). False: they stay on the phone. The app points it at
+/// DevSettings.cardsToCloud (lib/settings/dev_settings.dart); pure Dart
+/// code and tests get the safe default.
+bool Function() cardsLeavePhone = () => false;
 
 /// Every cloud document carries `expireAt` = write time + this; a Firestore
 /// TTL policy deletes it after that (firestore.rules allows 1 to 90 days).
@@ -120,34 +133,42 @@ List<DeviceLog> logsFromParts(Iterable<LogPart> parts) {
   ];
 }
 
-/// Kinds that are a player's own: they stay on the phone while sharing is
-/// off (the seating experiment's readings too).
+/// A player's hands: they stay on the phone while hand sharing is off.
 const _playerOwn = {
   EventKind.play,
   EventKind.cards,
   EventKind.undo,
+};
+
+/// Seat-finding signals (the seat radar): Bluetooth / UWB readings of the
+/// other phones, this phone's model, and the optional "where are you
+/// sitting" tap. Nothing about cards or actions; their own switch, ON by
+/// default.
+const seatSignals = {
   EventKind.device,
   EventKind.sense,
   EventKind.seat,
 };
 
-/// The cloud copy of a phone's log: see the library comment.
-List<NightEvent> cloudEvents(Iterable<NightEvent> events, {required bool sharing}) => [
+/// The cloud copy of a phone's log: see the library comment. A cards
+/// event becomes the stub `{e}` ("had cards") when [cards] may follow in a
+/// card document, else `{e, local: true}` (cards stay on the phone, so the
+/// TV does not spend reads asking for them).
+List<NightEvent> cloudEvents(Iterable<NightEvent> events,
+        {required bool sharing, bool seat = true, bool cards = false}) =>
+    [
       for (final e in events)
-        if (!_playerOwn.contains(e.kind))
-          e
-        else if (sharing)
-          e.kind == EventKind.cards ? e.withData({'e': e.data['e']}) : e
+        if (seatSignals.contains(e.kind) ? seat : (!_playerOwn.contains(e.kind) || sharing))
+          e.kind == EventKind.cards ? e.withData({'e': e.data['e'], if (!cards) 'local': true}) : e
     ];
 
 /// The cards this phone may put in the cloud at [nowMs]: entry -> cards,
-/// for entries that are not withdrawn and whose hand is over. Also returns
+/// for entries that are not withdrawn and were read at least [holdMs] ago. Also returns
 /// when the next held entry matures (null when none is held).
 (Map<int, List<int>>, int?) releasedCards(Iterable<NightEvent> events,
     {required int nowMs, int holdMs = cardHoldMs}) {
   final cards = <int, List<int>>{};
   final at = <int, int>{};
-  final done = <int>{};
   final undone = <int>{};
   for (final ev in events) {
     final e = ev.data['e'];
@@ -160,7 +181,6 @@ List<NightEvent> cloudEvents(Iterable<NightEvent> events, {required bool sharing
         if (c is List && c.length == 2) {
           cards[e] = c.cast<int>();
           at[e] = ev.ms;
-          if (ev.data['done'] == true) done.add(e);
         } else {
           cards.remove(e);
         }
@@ -168,21 +188,12 @@ List<NightEvent> cloudEvents(Iterable<NightEvent> events, {required bool sharing
         break;
     }
   }
-  // Only a live (not withdrawn) later entry proves this phone is in a
-  // later hand.
-  var live = 0;
-  for (final ev in events) {
-    final e = ev.data['e'];
-    if (e is int && !undone.contains(e) && (ev.kind == EventKind.play || ev.kind == EventKind.cards)) {
-      live = max(live, e);
-    }
-  }
   final out = <int, List<int>>{};
   int? next;
   for (final e in cards.keys) {
     if (undone.contains(e)) continue;
     final due = at[e]! + holdMs;
-    if (done.contains(e) || e < live || nowMs >= due) {
+    if (nowMs >= due) {
       out[e] = cards[e]!;
     } else {
       next = next == null ? due : min(next, due);
@@ -250,6 +261,9 @@ class Uploader {
   /// Called after every attempt (UI status).
   void Function()? onChange;
 
+  /// Hole cards may leave the phone ([cardsLeavePhone] unless given).
+  final bool Function() cardsToCloud;
+
   Timer? _timer;
   bool _busy = false;
   bool _stopped = true;
@@ -257,6 +271,14 @@ class Uploader {
 
   /// Last error, for a small "not uploaded yet" hint in the UI.
   Object? lastError;
+
+  /// When [lastError] happened, and the step that failed ("sign-in /
+  /// joining the night", "upload").
+  int? lastErrorAtMs;
+  String? lastErrorStep;
+
+  /// Attempts so far this run (the status line says "trying" vs "never ran").
+  int attempts = 0;
 
   Uploader({
     required this.log,
@@ -267,7 +289,9 @@ class Uploader {
     Backoff? backoff,
     this.minInterval = const Duration(seconds: 20),
     this.onChange,
-  })  : now = now ?? (() => DateTime.now().millisecondsSinceEpoch),
+    bool Function()? cardsToCloud,
+  })  : cardsToCloud = cardsToCloud ?? (() => cardsLeavePhone()),
+        now = now ?? (() => DateTime.now().millisecondsSinceEpoch),
         backoff = backoff ?? Backoff(cap: const Duration(minutes: 1));
 
   /// This phone's clock at the last fully successful upload.
@@ -278,7 +302,7 @@ class Uploader {
 
   /// part -> (events, fingerprint), what the cloud should hold now.
   Map<int, (List<NightEvent>, String)> _planParts() {
-    final evs = cloudEvents(log.events, sharing: log.sharing);
+    final evs = cloudEvents(log.events, sharing: log.sharing, seat: log.sharingSeat, cards: _cardsGoUp);
     final byPart = <int, List<NightEvent>>{};
     for (final e in evs) {
       byPart.putIfAbsent(partOf(e.seq), () => []).add(e);
@@ -294,10 +318,12 @@ class Uploader {
     };
   }
 
-  Map<int, List<int>> _wantCards() => log.sharing ? releasedCards(log.events, nowMs: now()).$1 : const {};
+  bool get _cardsGoUp => log.sharing && cardsToCloud();
+
+  Map<int, List<int>> _wantCards() => _cardsGoUp ? releasedCards(log.events, nowMs: now()).$1 : const {};
 
   /// When the next held card entry may go up (this phone's clock).
-  int? get nextCardRelease => log.sharing ? releasedCards(log.events, nowMs: now()).$2 : null;
+  int? get nextCardRelease => _cardsGoUp ? releasedCards(log.events, nowMs: now()).$2 : null;
 
   /// Cards entered but still held back on the phone.
   bool get holdingCards => nextCardRelease != null;
@@ -320,12 +346,17 @@ class Uploader {
 
   Future<UploadResult> drainOnce() async {
     if (_busy) return UploadResult.nothing;
-    if (!pending) return UploadResult.nothing;
     _busy = true;
+    var step = 'upload';
     try {
+      // Inside the try: an exception here must not kill the upload loop.
+      if (!pending) return UploadResult.nothing;
+      attempts++;
       if (log.meta['up.joined'] != true) {
+        step = 'sign-in / joining the night';
         await cloud.join(ticket, deviceId: log.deviceId, name: name);
         await log.setMeta('up.joined', true);
+        step = 'upload';
       }
       // Twice at most: the first write may measure the skew, which the
       // last part then carries.
@@ -340,6 +371,8 @@ class Uploader {
       return UploadResult.uploaded;
     } catch (e) {
       lastError = e;
+      lastErrorAtMs = now();
+      lastErrorStep = step;
       return UploadResult.failed;
     } finally {
       _busy = false;
@@ -451,9 +484,21 @@ class Uploader {
     _timer?.cancel();
     _timer = Timer(d, () async {
       if (_stopped) return;
-      final r = await drainOnce();
+      var r = UploadResult.failed;
+      try {
+        r = await drainOnce();
+      } catch (e) {
+        lastError = e;
+        lastErrorAtMs = now();
+      }
       if (_stopped) return;
-      _schedule(r == UploadResult.failed ? backoff.next() : _idleWait());
+      Duration wait;
+      try {
+        wait = r == UploadResult.failed ? backoff.next() : _idleWait();
+      } catch (_) {
+        wait = minInterval;
+      }
+      _schedule(wait);
     });
   }
 }

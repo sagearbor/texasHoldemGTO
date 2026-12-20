@@ -1,7 +1,7 @@
 name: felt_notes
 description: "Felt Notes: GTO poker trainer and home-game stats."
 publish_to: 'none'
-version: 0.3.3+29
+version: 0.3.4+57
 
 environment:
   sdk: '>=3.4.3 <4.0.0'
@@ -64,11 +64,38 @@ dependencies:
   # JPEGs do not shrink) to share to the Mac. 3.6.1 is pure Dart, Dart 3.0+,
   # and writes zip64 for sessions over 4 GB.
   archive: 3.6.1
+  # Cast to a TV (lib/ui/tv/cast/): finds Chromecasts on the Wi-Fi
+  # (_googlecast._tcp). Pure Dart, from flutter.dev. 0.3.2+8 is the last
+  # release for Dart 3.4 (0.3.3+1 needs Dart 3.10).
+  multicast_dns: 0.3.2+8
+  # Developer mode password check: SHA-256 (already a transitive dependency).
+  crypto: 3.0.8
+  # Pulse mode: the TV plays the leader's 30-second song preview (web,
+  # Android, iOS). 6.1.0 (Aug 2024) declares Flutter >=3.13 / Dart >=3.0.
+  audioplayers: 6.1.0
+  # Its platform packages, held at the same 2024 releases (the 2025 ones
+  # are untested on Flutter 3.22; later ones need Flutter 3.27+).
+  audioplayers_android: 5.0.0
+  audioplayers_darwin: 6.0.0
+  audioplayers_web: 5.0.1
+  audioplayers_platform_interface: 7.0.0
+  # Pulse mode selfie: crop to a centre square, 96x96 JPEG. Pure Dart.
+  # 4.2.0 is on archive 3.6.x (pinned above).
+  image: 4.2.0
+  # Pulse mode song search (iTunes Search API). Already a transitive
+  # dependency; pinned to the locked version.
+  http: 1.6.0
+  # "Listen on Apple Music" on the web TV (url_launcher_web is already in
+  # the build); phones open links through the tv_cast channel.
+  url_launcher_platform_interface: 2.3.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^3.0.0
+  # Firebase core mocks for test/firebase_init_test.dart (already a
+  # transitive dependency; pinned to the locked version).
+  firebase_core_platform_interface: 5.4.2
 
 flutter:
   uses-material-design: true

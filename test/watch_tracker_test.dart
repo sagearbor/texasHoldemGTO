@@ -190,8 +190,14 @@ void main() {
         final t = WatchHandTracker();
         t.onRead(p('As Kd'), 0, episode: 1, scene: 4);
         expect(t.onLookEnd(s('As'), 3000, scene: 4).action, WatchAction.confirm);
-        // One current card and one new one: new cards were dealt.
-        expect(t.onLookEnd(s('As 7c'), 6000, scene: 4).action, WatchAction.newHandUnread);
+        // One current card and one new one within a few minutes: the hand's
+        // card next to a board card (a showdown on the table), not a new
+        // deal (build 50; before, this started an unread hand, and the
+        // showdown then logged the old pair again as a new hand).
+        expect(t.onLookEnd(s('As 7c'), 6000, scene: 4).action, WatchAction.ignore);
+        // Later than that: new cards were dealt.
+        expect(t.onLookEnd(s('As 7c'), WatchHandTracker.showdownMs + 1000, scene: 4).action,
+            WatchAction.newHandUnread);
       });
     });
 
@@ -310,6 +316,41 @@ void main() {
       v.add(p('As Kd'), 0);
       expect(v.add([], 50), isNull);
       expect(v.add(p('As Kd'), 100), p('As Kd'));
+    });
+  });
+
+  group('Omaha (3-4 cards)', () {
+    test('a pair\'s card face up among board cards is not a new Omaha hand', () {
+      final t = WatchHandTracker();
+      expect(t.onRead(parseCards('Qc Tc'), 0, episode: 1, scene: 1).action, WatchAction.fill);
+      // Showdown: Qc on the table next to the flop's Jc 6c, two looks later.
+      final d = t.onRead(parseCards('Qc Jc 6c'), 167000, episode: 9, scene: 4);
+      expect(d.action, WatchAction.ignore);
+      expect(d.cards, canonicalPair(parseCards('Qc Tc')));
+    });
+
+    test('a pair read first grows into the 4-card hand, then the next hand', () {
+      final t = WatchHandTracker();
+      expect(t.onRead(p('As Kd'), 1000, episode: 1).action, WatchAction.fill);
+      final grow = t.onRead(p('As Kd Qh Jc'), 1500, episode: 1);
+      expect(grow.action, WatchAction.correct);
+      expect(grow.cards, p('As Kd Qh Jc'));
+      // Re-peeks showing any of the four confirm, a lone card is ignored.
+      expect(t.onRead(p('Qh Jc'), 9000, episode: 2).action, WatchAction.confirm);
+      expect(t.onRead(p('Kd Qh Jc As'), 9500, episode: 2).action, WatchAction.confirm);
+      expect(t.onRead(p('Qh 2c'), 9800, episode: 2).action, WatchAction.ignore);
+      // The next hand: four new cards.
+      final next = t.onRead(p('9s 8s 7d 2h'), 30000, episode: 3);
+      expect(next.action, WatchAction.newHand);
+      expect(next.cards, p('9s 8s 7d 2h'));
+      expect(spokenPair(next.cards), 'Nine of spades, eight of spades, seven of diamonds, two of hearts');
+    });
+
+    test('hold\'em is unchanged', () {
+      final t = WatchHandTracker();
+      t.onRead(p('As Kd'), 1000, episode: 1);
+      expect(t.onRead(p('As Kd'), 5000, episode: 2).action, WatchAction.confirm);
+      expect(t.onRead(p('9s 8s'), 30000, episode: 3).action, WatchAction.newHand);
     });
   });
 

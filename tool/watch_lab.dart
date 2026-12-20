@@ -26,9 +26,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:felt_notes/camera/board_watch.dart';
+import 'package:felt_notes/camera/corner_detector.dart';
 import 'package:felt_notes/camera/glyph_cnn.dart';
 import 'package:felt_notes/camera/glyph_reader.dart';
 import 'package:felt_notes/camera/watch_diagnostics.dart';
@@ -65,6 +67,10 @@ Future<void> main(List<String> argv) async {
   final sat = double.tryParse(opt('--sat', '') ?? '');
   // HLG HDR clip -> SDR like the live camera stream: a 3D LUT made by
   // tool/camera_lab/make_hlg_sdr_lut.py (this ffmpeg has no zscale).
+  // --tune key=value,...: lab-only reader overrides (glyph_reader.dart glyphTune).
+  for (final kv in (opt('--tune') ?? '').split(',').where((t) => t.contains('='))) {
+    glyphTune[kv.split('=')[0]] = double.parse(kv.split('=')[1]);
+  }
   final hlgLut = opt('--hlg');
   // Scene rotation in the frame, as CameraX delivers a phone held the other
   // way (sensor orientation): 90 = portrait-held phone, landscape video.
@@ -81,19 +87,63 @@ Future<void> main(List<String> argv) async {
   // street lay on the table; "?" for a rank or suit you cannot tell).
   final boardLabelsPath = opt('--board-labels');
   final boardDump = opt('--board-dump');
+  // Board truth only (no board reader): counts face-up board cards the
+  // hole-card reader took for the player's cards (same label format).
+  final boardTruthPath = opt('--board-truth');
+  final boardTruth = boardTruthPath == null
+      ? const <(int, int, List<int>)>[]
+      : [
+          for (final l in (jsonDecode(File(boardTruthPath).readAsStringSync()) as List).cast<Map<String, dynamic>>())
+            (
+              ((l['t0'] as num) * 1000).round(),
+              ((l['t1'] as num) * 1000).round(),
+              [
+                for (final t in (l['cards'] as String).split(RegExp(r'\s+')))
+                  if (!t.contains('?')) parseCards(t).first
+              ]
+            )
+        ];
+  // Board cards on the table at [tMs] (1 s slack each side).
+  Set<int> boardAt(int tMs) => {
+        for (final (t0, t1, cs) in boardTruth)
+          if (tMs >= t0 - 1000 && tMs <= t1 + 1000) ...cs
+      };
+  var boardHeroReads = 0, boardHeroCards = 0, confidentReads = 0;
   final board = args.remove('--board') || boardLabelsPath != null;
+  final cornersPath = opt('--corners');
   final pipe = WatchPipeline(WatchConfig(
     tta: args.remove('--tta'),
     whiteBalance: !args.remove('--no-wb'),
     warmLight: !args.remove('--no-warm'),
     minAgree: int.parse(opt('--agree', '2')!),
+    voteWindowMs: int.parse(opt('--window', '2500')!),
+    resetVotesOnGlobal: args.remove('--reset-global'),
+    flatAspect: double.parse(opt('--flat', '0')!),
+    uprightFlatAspect: double.parse(opt('--uflat', '1.0')!),
+    heroCardsMax: int.parse(opt('--hero-max', '4')!),
+    omahaMinCards: int.parse(opt('--omaha-min', '4')!),
+    looseInk: !args.remove('--no-loose'),
+    coarsePass: !args.remove('--no-coarse'),
+    maxSizeRatio: double.parse(opt('--ratio', '1.6')!),
+    maxCardsInView: int.parse(opt('--max-in-view', '0')!),
+    keepUnreadVotes: args.remove('--keep-unread'),
     readMaxShort: int.parse(opt('--read-short', '540')!),
     minCropFrac: double.parse(opt('--crop', '0.5')!),
     singleFrameScore: double.parse(opt('--single', '0.92')!),
     ringPaperMin: double.parse(opt('--ring', '0.5')!),
     maxBlobs: int.tryParse(opt('--max-blobs', '') ?? ''),
     findBoard: args.remove('--board'),
+    cornerReader: !args.remove('--no-corners'),
+    cornerScore: double.parse(opt('--corner-thr', '${const WatchConfig().cornerScore}')!),
   ));
+  // Corner reader stages (CornerDetector; see tool/watch_stills.dart):
+  // --corner-peaks N, --corner-rank heat|size, --corner-row N,
+  // --corner-probes 1,1.8,2.6 (or none), --no-turn-retry.
+  final cornerPeaks = int.tryParse(opt('--corner-peaks', '') ?? '');
+  final cornerRank = opt('--corner-rank');
+  final cornerRow = int.tryParse(opt('--corner-row', '') ?? '');
+  final cornerProbesOpt = opt('--corner-probes');
+  final noTurnRetry = args.remove('--no-turn-retry');
   if (args.length != 1) {
     stderr.writeln('usage: dart run tool/watch_lab.dart VIDEO [--short 720] [--fps 15] '
         '[--phone 2.0] [--labels L.json] [--start S] [--max S] [--tta] [--agree 2] '
@@ -101,6 +151,19 @@ Future<void> main(List<String> argv) async {
     exit(2);
   }
   final cnn = GlyphCnn.parse(File('assets/data/glyph_cnn.bin').readAsBytesSync());
+  // The learned corner reader as the app runs it (WatchConfig.cornerReader;
+  // --corners F: other networks, --no-corners: the glyph finder alone).
+  cornerConfidentScore = pipe.cfg.cornerScore;
+  final corners = pipe.cfg.cornerReader || cornersPath != null
+      ? CornerDetector.parse(File(cornersPath ?? 'assets/data/corner_net.bin').readAsBytesSync(),
+          maxPeaks: cornerPeaks,
+          rowExtra: cornerRow,
+          rowProbes: cornerProbesOpt == null
+              ? null
+              : [for (final t in cornerProbesOpt.split(',')) if (t != 'none') double.parse(t)],
+          bySize: cornerRank == null ? null : cornerRank == 'size',
+          turnRetry: noTurnRetry ? false : null)
+      : null;
   final proc = await Process.start(_ffmpeg, [
     '-hide_banner', '-nostats', '-loglevel', 'info',
     if (startSec > 0) ...['-ss', '$startSec'],
@@ -153,15 +216,30 @@ Future<void> main(List<String> argv) async {
   var cropPx = 0, emptyReads = 0;
 
   void deliver((ReadJob, GlyphReadResult, int, int) f) {
+    if (boardTruth.isNotEmpty) {
+      final on = boardAt(f.$1.tMs);
+      final conf = [for (final c in f.$2.hero) if (c.confident) c.card];
+      if (conf.isNotEmpty) confidentReads++;
+      final n = conf.where(on.contains).length;
+      if (n > 0) boardHeroReads++;
+      boardHeroCards += n;
+    }
     final pair = pipe.onRead(f.$1, f.$2, readMs: f.$4);
+    final evidence = pipe.lastEvidence;
     if (verbose) {
       stdout.writeln('  read @${(f.$1.tMs / 1000).toStringAsFixed(2)}s ${f.$1.width}x${f.$1.height} '
-          '${f.$4}ms ${f.$2.timingMs}: ${f.$2.hero.join(', ')}');
+          '${f.$4}ms ${f.$2.timingMs}: ${f.$2.hero.join(', ')}'
+          '${f.$2.heroSpread == null ? '' : ' | spread ${f.$2.heroSpread!.toStringAsFixed(1)} ratio '
+              '${f.$2.heroSizeRatio!.toStringAsFixed(2)} size ${f.$2.heroSize!.toStringAsFixed(3)} aspect ${f.$2.heroAspects.reduce(math.min).toStringAsFixed(2)}'}'
+          '${f.$2.heroAt.isEmpty ? '' : ' | at ${[for (var i = 0; i < f.$2.heroAt.length; i++) () {
+              final (x, y) = f.$1.framePoint(f.$2.heroAt[i]);
+              return '${cardToString(f.$2.hero[i].card)}@${x.round()},${y.round()}';
+            }()].join(' ')} md ${f.$2.heroSize == null ? '-' : (f.$2.heroSize! * f.$1.frameShort).toStringAsFixed(1)}'} | inView ${f.$2.cardsInView}');
     }
     if (pair == null) return;
-    final d = tracker.onRead(pair, f.$1.tMs, episode: pipe.cardEpisode, scene: pipe.sceneEpoch);
+    final d = tracker.onRead(pair, f.$1.tMs, episode: pipe.cardEpisode, scene: pipe.sceneEpoch, evidence: evidence);
     pipe.noteDecision(d);
-    if (d.startsHand) pipe.resetVotes();
+    pipe.votesAfter(d);
     decisions.add((f.$1.tMs, d));
   }
 
@@ -201,7 +279,7 @@ Future<void> main(List<String> argv) async {
     for (final (tl, seen) in pipe.lookEnds) {
       final d = tracker.onLookEnd(seen, tl, scene: pipe.sceneEpoch);
       if (d.action == WatchAction.ignore) continue;
-      if (d.startsHand) pipe.resetVotes();
+      pipe.votesAfter(d);
       decisions.add((tl, d));
     }
     pipe.lookEnds.clear();
@@ -210,7 +288,8 @@ Future<void> main(List<String> argv) async {
     final sw = Stopwatch()..start();
     final r = readGlyphs(job.rgba, job.width, job.height,
         cnn: cnn, tta: pipe.cfg.tta, scaleShortSide: job.scaleShortSide, warmLight: pipe.cfg.warmLight, ringPaperMin: pipe.cfg.ringPaperMin,
-        maxBlobs: pipe.cfg.maxBlobs, findBoard: pipe.cfg.findBoard);
+        maxBlobs: pipe.cfg.maxBlobs, findBoard: pipe.cfg.findBoard, looseInk: pipe.cfg.looseInk, coarsePass: pipe.cfg.coarsePass,
+        corners: corners);
     final ms = sw.elapsedMilliseconds;
     for (final e in r.timingMs.entries) {
       if (e.key != 'total') stageMs[e.key] = (stageMs[e.key] ?? 0) + e.value;
@@ -246,7 +325,8 @@ Future<void> main(List<String> argv) async {
   stdout.writeln('\n--- decisions');
   for (final (t, d) in decisions.where((e) => e.$2.action != WatchAction.confirm)) {
     stdout.writeln('${(t / 1000).toStringAsFixed(1)}s ${d.action.name.padRight(8)} ${prettyCards(d.cards)}'
-        '${d.previous == null ? '' : ' (was ${prettyCards(d.previous!)})'}');
+        '${d.previous == null ? '' : ' (was ${prettyCards(d.previous!)})'}'
+        '${d.evidence == null ? '' : '  ${d.evidence}'}');
   }
   final sum = WatchSessionSummary(endMs, pipe.counts, pipe.peeks);
   stdout.writeln('\n--- summary');
@@ -286,6 +366,18 @@ Future<void> main(List<String> argv) async {
       for (final l in labels) (((l['t'] as num) * 1000).round(), canonicalPair(parseCards(l['cards'] as String)))
     ];
     stdout.writeln(scoreAgainstLabels(decisions, lab));
+    if (boardTruth.isNotEmpty) {
+      // Logged pairs holding a card that lay face up on the board then
+      // (and is not that hand's real hole card).
+      var logs = 0;
+      for (final (t, d) in decisions) {
+        if (d.cards.isEmpty || d.action == WatchAction.ignore || d.action == WatchAction.confirm) continue;
+        final near = lab.reduce((a, b) => (a.$1 - t).abs() <= (b.$1 - t).abs() ? a : b);
+        if (d.cards.any((c) => boardAt(t).contains(c) && !near.$2.contains(c))) logs++;
+      }
+      stdout.writeln('BOARD-AS-HERO: reads with a board card $boardHeroReads of $confidentReads confident reads '
+          '($boardHeroCards cards); logged pairs with a board card $logs');
+    }
     if (markersPath != null) {
       final marks = [
         for (final m in (jsonDecode(File(markersPath).readAsStringSync()) as List).cast<Map<String, dynamic>>())
@@ -296,30 +388,39 @@ Future<void> main(List<String> argv) async {
   }
 }
 
-/// The hand log the decisions produce: (start ms, final cards) per hand;
-/// no cards = a hand counted but not read. newHand / newHandUnread start a
-/// hand; fill starts the first one or fills an unread one; correct replaces
-/// the cards.
-List<(int, List<int>)> handLog(List<(int, WatchDecision)> decisions) {
-  final hands = <(int, List<int>)>[];
+/// The hand log the decisions produce: (start ms, final cards, certainty
+/// of the decision that set them) per hand; no cards = a hand counted but
+/// not read. newHand / newHandUnread start a hand; fill starts the first
+/// one or fills an unread one; correct replaces the cards.
+List<(int, List<int>, double?)> handLog(List<(int, WatchDecision)> decisions) {
+  final hands = <(int, List<int>, double?)>[];
   for (final (t, d) in decisions) {
     switch (d.action) {
       case WatchAction.fill:
         if (hands.isNotEmpty && hands.last.$2.isEmpty) {
-          hands[hands.length - 1] = (hands.last.$1, d.cards);
+          hands[hands.length - 1] = (hands.last.$1, d.cards, d.certainty);
         } else {
-          hands.add((t, d.cards));
+          hands.add((t, d.cards, d.certainty));
         }
       case WatchAction.newHand:
-        hands.add((t, d.cards));
+        hands.add((t, d.cards, d.certainty));
       case WatchAction.newHandUnread:
-        hands.add((t, const []));
+        hands.add((t, const [], null));
       case WatchAction.correct:
-        if (hands.isNotEmpty) hands[hands.length - 1] = (hands.last.$1, d.cards);
+        if (hands.isNotEmpty) hands[hands.length - 1] = (hands.last.$1, d.cards, d.certainty);
       case _:
     }
   }
   return hands;
+}
+
+String _pct(double? c) => c == null ? '-' : '${(c * 100).round()}%';
+
+/// min / median / max of the known certainties in [cs].
+String _spread(Iterable<double?> cs) {
+  final v = [for (final c in cs) if (c != null) c]..sort();
+  if (v.isEmpty) return 'n 0';
+  return 'n ${v.length} min ${_pct(v.first)} median ${_pct(v[v.length ~/ 2])} max ${_pct(v.last)}';
 }
 
 /// Hand boundaries against the spoken "next hand" markers: a marker is
@@ -379,6 +480,7 @@ String scoreAgainstLabels(List<(int, WatchDecision)> decisions, List<(int, List<
     }
   }
   var right = 0, wrong = 0, missed = 0, unread = 0, bounds = 0;
+  final rightC = <double?>[], wrongC = <double?>[];
   final out = StringBuffer();
   for (var l = 0; l < labels.length; l++) {
     final h = handOf[l];
@@ -386,21 +488,31 @@ String scoreAgainstLabels(List<(int, WatchDecision)> decisions, List<(int, List<
     final ok = got != null && got.length == 2 && _same(got, labels[l].$2);
     if (ok) {
       right++;
+      rightC.add(hands[h!].$3);
     } else if (got == null) {
       missed++;
     } else if (got.isEmpty) {
       unread++;
     } else {
       wrong++;
+      wrongC.add(hands[h!].$3);
     }
     if (l > 0 && h != null && handOf[l - 1] != null && handOf[l - 1] != h) bounds++;
     out.writeln('${(labels[l].$1 / 1000).toStringAsFixed(1)}s truth ${prettyCards(labels[l].$2)}  '
         'logged ${got == null ? '-' : got.isEmpty ? '(not read)' : prettyCards(got)}  '
-        '${ok ? 'OK' : got == null ? 'MISSED' : got.isEmpty ? 'UNREAD (hand counted)' : 'WRONG'}');
+        '${ok ? 'OK' : got == null ? 'MISSED' : got.isEmpty ? 'UNREAD (hand counted)' : 'WRONG'}'
+        '${h == null || got!.isEmpty ? '' : '  ${_pct(hands[h].$3)}'}');
   }
   final spurious = labelOf.where((l) => l == null).length;
   out.writeln('hands ${labels.length}: right $right, wrong $wrong, counted unread $unread, missed $missed; '
       'spurious logged hands $spurious; false logs ${wrong + spurious}');
+  final spuriousC = [
+    for (var h = 0; h < hands.length; h++)
+      if (labelOf[h] == null && hands[h].$2.isNotEmpty) hands[h].$3
+  ];
+  out.writeln('certainty: logged ${_spread([for (final h in hands) if (h.$2.isNotEmpty) h.$3])}; '
+      'right ${_spread(rightC)}; wrong [${wrongC.map(_pct).join(', ')}]; '
+      'spurious [${spuriousC.map(_pct).join(', ')}]');
   out.write('hand boundaries: ${labels.length - 1} true, $bounds found between logged hands, '
       '${hands.length} hands logged');
   return out.toString();

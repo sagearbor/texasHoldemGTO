@@ -82,6 +82,11 @@ class LoggedHand {
   /// the next hand began. Counts as a fold in every stat.
   final bool assumed;
 
+  /// A raise's size as the player swiped it, in half pots (1 = half pot,
+  /// 2 = pot, 3 = 1.5 pot): their estimate, not counted chips. Stats treat
+  /// every raise the same for now.
+  final int? raiseHalves;
+
   LoggedHand({
     required this.number,
     required this.cards,
@@ -94,7 +99,8 @@ class LoggedHand {
     this.board,
     this.start,
     this.assumed = false,
-  });
+    int? raiseHalves,
+  }) : raiseHalves = action == PreAction.raise ? raiseHalves : null;
 
   /// A new [action] is a real tap, so it clears [assumed].
   LoggedHand copyWith({
@@ -117,6 +123,7 @@ class LoggedHand {
         tag: tag,
         start: start,
         assumed: !clearAction && action == null && assumed,
+        raiseHalves: clearAction || (action != null && action != this.action) ? null : raiseHalves,
       );
 
   HandClass? get hand =>
@@ -137,6 +144,7 @@ class LoggedHand {
         if (board != null && board!.isNotEmpty) 'b': board,
         if (start != null) 's': start,
         if (assumed) 'af': true,
+        if (raiseHalves != null) 'rh': raiseHalves,
       };
 
   static LoggedHand fromJson(Map<String, dynamic> j) => LoggedHand(
@@ -151,8 +159,20 @@ class LoggedHand {
         board: (j['b'] as List?)?.cast<int>(),
         start: j['s'] as int?,
         assumed: j['af'] as bool? ?? false,
+        raiseHalves: j['rh'] as int?,
       );
 }
+
+/// "6:07 AM": the local clock time of epoch [ms].
+String clockTime(int ms) {
+  final d = DateTime.fromMillisecondsSinceEpoch(ms);
+  final h = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  return '$h:${d.minute.toString().padLeft(2, '0')} ${d.hour < 12 ? 'AM' : 'PM'}';
+}
+
+/// The night's name with its start time ("Game night 11/5 · 6:07 AM"), so
+/// two nights on one day can be told apart (History, the recap).
+String nightTitle(HomeSession s) => '${s.name} · ${clockTime(s.started)}';
 
 class HomeSession {
   final String id;
@@ -191,6 +211,9 @@ class HomeSession {
   PreAction? pendingAction;
   Facing? pendingFacing;
 
+  /// The size of a pending raise in half pots ([LoggedHand.raiseHalves]).
+  int? pendingRaiseHalves;
+
   /// "I didn't see this hand": close it with no action (unknown), not a fold.
   bool pendingSkip;
 
@@ -202,6 +225,11 @@ class HomeSession {
   /// Names on tonight's roster who are not in the dealing rotation (never
   /// dealt in the first orbit). They join the rotation when they deal.
   final List<String> bench;
+
+  /// The two cards in the logger's slots for the hand being played (typed,
+  /// picked or read by Watch my cards), or null. In memory only: End game
+  /// night logs the hand being played with them ([HomeGameModel.end]).
+  List<int>? slotCards;
 
   HomeSession({
     required this.id,
@@ -218,6 +246,7 @@ class HomeSession {
     this.handStartedAt,
     this.pendingAction,
     this.pendingFacing,
+    this.pendingRaiseHalves,
     this.pendingSkip = false,
     this.learnedSeats,
     List<String>? bench,
@@ -375,6 +404,7 @@ class HomeSession {
         if (currentBoard.isNotEmpty) 'cb': currentBoard,
         if (pendingAction != null) 'pa': pendingAction!.index,
         if (pendingFacing != null) 'pf': pendingFacing!.index,
+        if (pendingRaiseHalves != null) 'pr': pendingRaiseHalves,
         if (pendingSkip) 'pk': true,
       };
 
@@ -406,6 +436,7 @@ class HomeSession {
           (learned != null ? null : (hands.isEmpty ? started : hands.last.ts)),
       pendingAction: j['pa'] == null ? null : PreAction.values[j['pa'] as int],
       pendingFacing: j['pf'] == null ? null : Facing.values[j['pf'] as int],
+      pendingRaiseHalves: j['pr'] as int?,
       pendingSkip: j['pk'] as bool? ?? false,
       learnedSeats: learned,
       bench: (j['bench'] as List?)?.cast<String>().toList(),
@@ -687,7 +718,7 @@ class HomeGameModel extends ChangeNotifier {
   }
 
   void _close(HomeSession s,
-      {List<int>? cards, PreAction? action, Facing? facing, bool assumed = false}) {
+      {List<int>? cards, PreAction? action, Facing? facing, bool assumed = false, int? raiseHalves}) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final board = s.currentBoard.isEmpty ? null : List<int>.of(s.currentBoard);
     s.currentBoard = [];
@@ -702,11 +733,13 @@ class HomeGameModel extends ChangeNotifier {
       board: board,
       start: s.handStartedAt,
       assumed: assumed && action != null,
+      raiseHalves: raiseHalves,
     ));
     s.buttonSeat = (s.buttonSeat + 1) % s.tableSize;
     s.handStartedAt = now;
     s.pendingAction = null;
     s.pendingFacing = null;
+    s.pendingRaiseHalves = null;
     s.pendingSkip = false;
   }
 
@@ -722,13 +755,39 @@ class HomeGameModel extends ChangeNotifier {
     _changed();
   }
 
+  /// Next hand from a screen that cannot ask who deals (Watch my cards'
+  /// black screen: a new pair read, the Next hand button or the pad's
+  /// sideways swipe). In the first orbit of a learned-seat night the
+  /// logger closes hands with dealer taps instead, so this moves on as
+  /// [nextHand] does there: the next name in the typed order is taken as
+  /// the dealer (the dealer chip, [setDealer], fixes a wrong guess), and
+  /// before anyone was tapped the hand being played is taken as dealt by
+  /// the first name. Without this every hand Watch saw in the first orbit
+  /// was dropped (build 40 field report: "0 hands logged").
+  ///
+  /// [untappedUnknown] (Watch my cards): a hand with no tap closes as
+  /// unknown ("not recorded"), not as the default fold.
+  void nextHandBlind({List<int>? cards, bool untappedUnknown = false}) {
+    final s = active;
+    if (s == null) return;
+    if (untappedUnknown && s.pendingAction == null) s.pendingSkip = true;
+    if (!s.handInProgress) {
+      final n = s.learnedSeats;
+      if (n == null) return;
+      s.handStartedAt = s.started;
+      s.learnDealer(n % s.tableSize);
+    }
+    nextHand(cards: cards);
+  }
+
   void _closePending(HomeSession s, List<int>? cards) {
     final a = s.pendingAction ?? (s.pendingSkip ? null : PreAction.fold);
     _close(s,
         cards: cards,
         action: a,
         facing: s.pendingAction == null ? null : s.pendingFacing,
-        assumed: s.pendingAction == null);
+        assumed: s.pendingAction == null,
+        raiseHalves: s.pendingRaiseHalves);
   }
 
   /// Your tap for the hand being played now; null clears it (back to the
@@ -737,9 +796,19 @@ class HomeGameModel extends ChangeNotifier {
   void setPending(PreAction? action, {Facing? facing}) {
     final s = active;
     if (s == null) return;
+    if (action != s.pendingAction) s.pendingRaiseHalves = null;
     s.pendingAction = action;
     s.pendingFacing = action == null ? null : facing;
     s.pendingSkip = false;
+    _changed();
+  }
+
+  /// The pending raise's size in half pots (the pad's swipe count). Only
+  /// while the pending action is a raise.
+  void setPendingRaiseSize(int halves) {
+    final s = active;
+    if (s == null || s.pendingAction != PreAction.raise) return;
+    s.pendingRaiseHalves = halves;
     _changed();
   }
 
@@ -751,6 +820,7 @@ class HomeGameModel extends ChangeNotifier {
     if (skip) {
       s.pendingAction = null;
       s.pendingFacing = null;
+      s.pendingRaiseHalves = null;
     }
     _changed();
   }
@@ -808,6 +878,7 @@ class HomeGameModel extends ChangeNotifier {
         (s.hands.isEmpty ? s.started : s.hands.last.ts);
     s.pendingAction = last.assumed ? null : last.action;
     s.pendingFacing = last.assumed ? null : last.facing;
+    s.pendingRaiseHalves = last.assumed ? null : last.raiseHalves;
     s.pendingSkip = last.action == null;
     _changed();
   }
@@ -924,8 +995,18 @@ class HomeGameModel extends ChangeNotifier {
     _changed();
   }
 
+  /// Ends the night. The hand being played is logged first when anything
+  /// was entered for it (its cards in the slots, or a tap): the owner saw
+  /// Watch my cards log it, and a recap of "0 hands" was wrong. An
+  /// untouched hand (nobody looked) is not a hand.
   void end() {
-    active?.closed = true;
+    final s = active;
+    if (s == null) return;
+    if (s.handInProgress && (s.slotCards != null || s.pendingAction != null)) {
+      _closePending(s, s.slotCards);
+    }
+    s.slotCards = null;
+    s.closed = true;
     _changed();
   }
 
@@ -935,6 +1016,29 @@ class HomeGameModel extends ChangeNotifier {
     sessions.clear();
     dashboardDelayMinutes = 15;
     notifyListeners();
+  }
+
+  /// The night End game night just closed, if it can be taken back: the
+  /// most recent night, nothing playing now, its last hand (or start)
+  /// within [window].
+  HomeSession? resumable({Duration window = const Duration(hours: 12), int? nowMs}) {
+    if (active != null || sessions.isEmpty) return null;
+    final s = sessions.last;
+    final last = s.hands.isEmpty ? s.started : s.hands.last.ts;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    return now - last <= window.inMilliseconds ? s : null;
+  }
+
+  /// Reopens [s] as the night being played (hand count, seats and dealer
+  /// are as they were). The table night re-attaches by itself
+  /// (TableNightService watches the model).
+  void resume(HomeSession s) {
+    if (!sessions.contains(s)) return;
+    for (final x in sessions) {
+      x.closed = true;
+    }
+    s.closed = false;
+    _changed();
   }
 
   void delete(HomeSession s) {

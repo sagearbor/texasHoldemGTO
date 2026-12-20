@@ -1,11 +1,15 @@
 package com.sagearbor.feltnotes.app
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -13,6 +17,10 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity: FlutterActivity() {
     private var record: RecordChannel? = null
     private var ble: BleChannel? = null
+    // Pulse mode: heart rate from the Felt Notes Pulse Wear OS app.
+    private var pulse: PulseChannel? = null
+    // Cast to a TV: mDNS discovery of Chromecasts needs multicast delivered.
+    private var castLock: WifiManager.MulticastLock? = null
 
     // Runtime permission prompts for the native channels (record mode's
     // location, Bluetooth for nearby games): one callback per request code.
@@ -42,6 +50,33 @@ class MainActivity: FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         record = RecordChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         ble = BleChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        pulse = PulseChannel(this, flutterEngine.dartExecutor.binaryMessenger)
+        // "Show on the TV" (lib/ui/tv/show_on_tv.dart): the TV link in the
+        // browser, or the system screen-cast settings. false = not possible.
+        // multicastLock: held while Cast to a TV looks for Chromecasts.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "felt_notes/tv_cast")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "multicastLock") {
+                    result.success(setCastLock(call.argument<Boolean>("on") == true))
+                    return@setMethodCallHandler
+                }
+                val intent = when (call.method) {
+                    "openUrl" -> Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url") ?: ""))
+                    "castSettings" -> Intent(Settings.ACTION_CAST_SETTINGS)
+                    else -> null
+                }
+                if (intent == null) {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                try {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.success(false)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "felt_notes/audio_route")
             .setMethodCallHandler { call, result ->
                 if (call.method != "outputs") {
@@ -65,6 +100,33 @@ class MainActivity: FlutterActivity() {
                     result.error("audio_route", e.toString(), null)
                 }
             }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        pulse?.dispose()
+        pulse = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun setCastLock(on: Boolean): Boolean = try {
+        if (on) {
+            val lock = castLock ?: (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                .createMulticastLock("felt_notes_cast").also {
+                    it.setReferenceCounted(false)
+                    castLock = it
+                }
+            if (!lock.isHeld) lock.acquire()
+        } else {
+            castLock?.let { if (it.isHeld) it.release() }
+        }
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    override fun onDestroy() {
+        setCastLock(false)
+        super.onDestroy()
     }
 
     private fun kind(type: Int): String = when (type) {

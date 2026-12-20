@@ -34,6 +34,7 @@ import 'ble_payload.dart';
 import 'distance_test.dart' show HealAction, RadioHealth;
 import 'uwb_android.dart';
 import 'nearby_ble.dart';
+import 'pulse.dart';
 import 'sense.dart';
 
 class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
@@ -53,6 +54,14 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
   /// What this phone advertises now (null: nothing).
   String? advertising;
   bool advertiseFailed = false;
+
+  /// The native error code of the last failed advert (Android
+  /// AdvertiseCallback codes), for the logs.
+  int? advertCode;
+
+  /// Bumped per advertise call: a slow answer to an older call must not
+  /// overwrite the newer one's result.
+  int _advertGen = 0;
 
   bool _foreground = true;
   String? _loopNight;
@@ -166,8 +175,22 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
   /// Scans are readings (logged), not just a search for games.
   bool get _sensing => _inGame || _recording;
 
+  /// When this phone last heard its own night's host advertising (a
+  /// player; this run). With no cloud, a host gone quiet for minutes most
+  /// likely ended the game.
+  int? hostHeardMs;
+
+  /// Scan cadence while sensing (a table night or Record the table).
+  static const sensingInterval = Duration(seconds: 10);
+
+  /// One `sense` event per this much reading: about every second scan, so
+  /// the upload (every 20 s at most) always has fresh readings.
+  static const senseWindowMs = 15000;
+
   Duration get _interval {
-    if (_sensing) return const Duration(seconds: 30);
+    // In a game: a 4 s scan every 10 s so the seat radar keeps up (about
+    // 40% radio duty while a night is on; see docs/MULTIPHONE.md, battery).
+    if (_sensing) return sensingInterval;
     // Nobody hosting for a while: look less often.
     return _quietScans > 9 ? const Duration(seconds: 60) : const Duration(seconds: 20);
   }
@@ -190,37 +213,76 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
     if (allowed) await _onNightAsync();
   }
 
+  /// Out of a game, the search for hosts runs only while the Play tab is
+  /// on screen (battery): the shell switches this as tabs change.
+  bool _looking = false;
+  bool get looking => _looking;
+
+  void setLooking(bool on) {
+    if (on == _looking) return;
+    _looking = on;
+    if (!_started || !allowed || _paused) return;
+    if (on) {
+      _schedule(Duration.zero);
+    } else if (!_sensing) {
+      _timer?.cancel();
+    }
+  }
+
   void _schedule(Duration d) {
     _timer?.cancel();
     if (!allowed || _paused) return;
-    // Out of a game, only look while the app is on screen.
-    if (!_foreground && !_sensing) return;
+    // Out of a game, only look while the app and the Play tab are on screen.
+    if (!_sensing && (!_foreground || !_looking)) return;
     _timer = Timer(d, () async {
       await _scanOnce();
       final soon = _soon;
       _soon = false;
-      _schedule(soon ? const Duration(seconds: 2) : _interval);
+      _schedule(_burstWant != null
+          ? const Duration(milliseconds: 300) // a pulse was heard: burst now
+          : soon
+              ? const Duration(seconds: 2)
+              : _interval);
     });
   }
 
   Future<void> _scanOnce() async {
-    if (_scanning) return;
+    if (_scanning) {
+      // A pulse waits for the scan that is running, then goes.
+      if (_burstWant == null) return;
+      for (var i = 0; i < 60 && _scanning; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (_scanning) return;
+    }
+    final burst = _sensing ? _burstWant : null;
+    _burstWant = null;
     _scanning = true;
     final t0 = DateTime.now().millisecondsSinceEpoch;
     try {
       poweredOn = await blePoweredOn();
-      final got = poweredOn ? await bleScan(4000) : const <BleSighting>[];
+      final got = poweredOn ? await bleScan(burst != null ? pulseMs : 4000) : const <BleSighting>[];
       final now = DateTime.now().millisecondsSinceEpoch;
       _recent
         ..removeWhere((s) => s.ms < now - 120000)
         ..addAll(got);
       final mine = _tn.night?.nightId;
-      final g = gamesIn(_recent, sinceMs: now - 120000).where((x) => x.advert.nightId != mine).toList();
+      final all = gamesIn(_recent, sinceMs: now - 120000);
+      if (mine != null && all.any((x) => x.advert.nightId == mine)) hostHeardMs = now;
+      final g = all.where((x) => x.advert.nightId != mine).toList();
       _quietScans = g.isEmpty ? _quietScans + 1 : 0;
       final changed = g.length != games.length || [for (var i = 0; i < g.length; i++) g[i].advert.nightId != games[i].advert.nightId].any((x) => x);
       games = g;
       if (changed) notifyListeners();
-      if (_sensing) await _sense(got, scanMs: now - t0);
+      if (_sensing) {
+        if (burst != null) {
+          await _senseBurst(got, burst, startMs: t0, nowMs: now);
+        } else {
+          await _sense(got, scanMs: now - t0);
+        }
+      }
+      _afterScan(got, now);
+      await _retryAdvert();
     } catch (e) {
       debugPrint('nearby scan: $e');
     } finally {
@@ -244,11 +306,21 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _onNightAsync() async {
     if (!allowed || _paused) return;
     final n = _tn.night;
+    if (n?.nightId != _pulseNight) {
+      // Pulse counters are per night.
+      _pulseNight = n?.nightId;
+      _pulseHost = PulseHost();
+      _pulseFollower.reset();
+      _peersHeard.clear();
+      _hostLastHeardMs = null;
+      _pendingPulse?.cancel();
+      _burstWant = null;
+    }
     String? want;
     String? name;
     if (n != null) {
       want = n.isOrganizer
-          ? advertUuid(GameAdvert(n.nightId, n.ticket.secret, flags: _flags))
+          ? advertUuid(GameAdvert(n.nightId, n.ticket.secret, flags: _flags, pulse: _pulseHost.counter))
           : advertUuid(PresenceAdvert(n.deviceId, nightTagOf(n.nightId), flags: _flags));
       if (n.isOrganizer) name = n.ticket.organizerName;
     } else if (_recording && _selfDevice != null) {
@@ -261,8 +333,7 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
         await bleStopAdvertising();
         if (uwb) await uwbStop();
       } else {
-        advertiseFailed = !await bleAdvertise(want,
-            name: name, connectable: uwb && !kIsWeb && Platform.isAndroid && n != null);
+        await _advertise(want, name: name, inNight: n != null);
         if (uwb) await uwbStart(n?.deviceId ?? _selfDevice!);
       }
       notifyListeners();
@@ -277,6 +348,144 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
       _senseLog = null;
     }
     if (changed) _schedule(_sensing ? const Duration(seconds: 2) : _interval);
+  }
+
+  /// Starts advertising [uuid] and records the result: in the local
+  /// log, debug output, and (via [_phoneState]'s `adv`) every `sense`
+  /// event the cloud gets. Build 45's test: a son's phone never listed the
+  /// host's game and nothing said whether the host was advertising.
+  Future<void> _advertise(String uuid, {String? name, required bool inNight}) async {
+    final gen = ++_advertGen;
+    final ok = await bleAdvertise(uuid, name: name, connectable: uwb && !kIsWeb && Platform.isAndroid && inNight);
+    if (gen != _advertGen) return; // a newer advert went out meanwhile
+    advertiseFailed = !ok;
+    if (ok) advertCode = null;
+    final f = {'ok': ok, 'uuid': uuid, if (!ok && advertCode != null) 'code': advertCode};
+    _line('advert_result', f);
+    debugPrint('nearby advert: $f');
+  }
+
+  /// A failed advert (or one Bluetooth dropped) is tried again on the next
+  /// scan round instead of never: [advertising] is the wish, the radio
+  /// may not have it.
+  Future<void> _retryAdvert() async {
+    if (!advertiseFailed || advertising == null || !poweredOn || _paused) return;
+    _line('advert_retry', {'code': advertCode});
+    advertising = null;
+    await _onNightAsync();
+  }
+
+  /// `adv` in the logs and sense events: what this phone's advert is
+  /// doing.
+  String get advertStatus => advertStatusOf(advertising, failed: advertiseFailed, code: advertCode);
+
+  // --------------------------------------------------------- radar pulse
+
+  PulseHost _pulseHost = PulseHost();
+  final PulseFollower _pulseFollower = PulseFollower();
+  String? _pulseNight;
+
+  /// A burst to take on the next scan round: (counter, why).
+  (int, String)? _burstWant;
+  Timer? _pendingPulse;
+
+  /// Presence adverts of this night the host has heard (a new one: a
+  /// phone joined, pulse).
+  final Set<String> _peersHeard = {};
+
+  /// When this phone last heard its own night's host in a scan.
+  int? _hostLastHeardMs;
+
+  /// Bumped after each burst this phone took (the host's radar fetches
+  /// 5 s and 15 s later and resets its smoothing).
+  final pulseBursts = ValueNotifier<int>(0);
+
+  /// The host can pulse (in its own night, Bluetooth on).
+  bool get canPulse => allowed && !_paused && (_tn.night?.isOrganizer ?? false);
+
+  /// Milliseconds until the next pulse may start (0: now).
+  int pulseDueInMs() => _pulseHost.dueInMs(DateTime.now().millisecondsSinceEpoch);
+
+  /// The host asks every phone for a 5-second burst ([why]: "button",
+  /// "radar", "join"). True when it started now; false when it waits for
+  /// the 20-second gap (then it starts by itself) or cannot pulse.
+  Future<bool> pulse(String why) async {
+    if (!canPulse) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!_pulseHost.request(now, why)) {
+      _pendingPulse?.cancel();
+      _pendingPulse = Timer(Duration(milliseconds: _pulseHost.dueInMs(now) + 50), _firePending);
+      _line('pulse_wait', {'why': why, 'in_ms': _pulseHost.dueInMs(now)});
+      return false;
+    }
+    await _startPulse(why);
+    return true;
+  }
+
+  void _firePending() {
+    if (!canPulse) return;
+    final why = _pulseHost.takePending(DateTime.now().millisecondsSinceEpoch);
+    if (why != null) unawaited(_startPulse(why));
+  }
+
+  Future<void> _startPulse(String why) async {
+    final c = _pulseHost.counter;
+    _line('pulse', {'role': 'host', 'c': c, 'why': why});
+    _burstWant = (c, why);
+    await _onNightAsync(); // the advert with the new counter
+    _schedule(Duration.zero);
+  }
+
+  /// One burst: every reading kept, one compact `sense` event, uploaded
+  /// at once.
+  Future<void> _senseBurst(List<BleSighting> got, (int, String) want, {required int startMs, required int nowMs}) async {
+    final n = _tn.night;
+    final peers = scanPeers(got, selfKey: _selfKey);
+    final b = PulseBurst(want.$1, startMs, why: want.$2)..add(peers);
+    final state = await _phoneState();
+    _line('pulse_scan', {...scanLine(peers, scanMs: nowMs - startMs), 'c': want.$1, ...state});
+    if (n != null) {
+      await n.appendEvent(EventKind.sense, b.summary(nowMs, extra: state));
+      n.uploader?.flushNow();
+    }
+    _line('pulse_done', {'c': want.$1, 'readings': b.readings, 'peers': peers.length});
+    pulseBursts.value++;
+  }
+
+  /// After every scan: a joined phone answers a new pulse counter in its
+  /// host's advert and notices the host going quiet; the host pulses when
+  /// a phone of its night is heard for the first time.
+  void _afterScan(List<BleSighting> got, int now) {
+    final n = _tn.night;
+    if (n == null) return;
+    if (!n.isOrganizer) {
+      var heardHost = false;
+      for (final s in got) {
+        final a = s.advert;
+        if (a is! GameAdvert || a.nightId != n.nightId) continue;
+        heardHost = true;
+        if (_pulseFollower.heard(a.pulse, now)) {
+          _burstWant = (a.pulse, 'heard');
+          _line('pulse', {'role': 'joiner', 'c': a.pulse});
+        }
+        break;
+      }
+      if (heardHost) {
+        _hostLastHeardMs = now;
+      } else if (_hostLastHeardMs != null && now - _hostLastHeardMs! > 30000) {
+        // The host stops advertising when it ends the night: ask the
+        // cloud now instead of at the next 45-second check.
+        unawaited(_tn.hostMaybeGone());
+      }
+      return;
+    }
+    final tag = nightTagOf(n.nightId);
+    var joined = false;
+    for (final s in got) {
+      final a = s.advert;
+      if (a is PresenceAdvert && a.nightTag == tag && _peersHeard.add(a.peerKey)) joined = true;
+    }
+    if (joined) unawaited(pulse('join'));
   }
 
   // ----------------------------------------------- seating experiment
@@ -305,6 +514,7 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
         'app': app,
         'uwb': uwb,
         'key': _selfKey,
+        'adv': advertStatus,
         if (_recording || _tn.isCamera) 'role': 'camera',
       };
       await n.appendEvent(EventKind.device, data);
@@ -327,7 +537,7 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (n != null) {
       _window.addScan(peers, now);
-      if (_window.startMs != null && now - _window.startMs! >= 55000) {
+      if (_window.startMs != null && now - _window.startMs! >= senseWindowMs) {
         // Android UWB: the minute's counts, and every 10 minutes the night
         // so far (only from phones with UWB hardware).
         final ua = uwbTelemetry.takeMinute();
@@ -375,7 +585,7 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
       final st = await b.batteryState;
       chg = st == BatteryState.charging || st == BatteryState.full;
     } catch (_) {}
-    return {'fg': _foreground, 'scr': await screenOn(), 'bat': bat, 'chg': chg};
+    return {'fg': _foreground, 'scr': await screenOn(), 'bat': bat, 'chg': chg, 'adv': advertStatus};
   }
 
   /// iPhone pairs: the phone whose own key sorts first starts the token
@@ -484,11 +694,19 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
           if (u != null) _uwbAsked.remove(u);
         }
       case 'bt':
+        final was = poweredOn;
         poweredOn = e['on'] == true;
         if (_sensing) _line('ble_event', e);
+        // Bluetooth back on: the radio lost the advert, send it again.
+        if (poweredOn && !was && advertising != null) {
+          advertising = null;
+          unawaited(_onNightAsync());
+        }
         notifyListeners();
-      case 'scanFailed':
       case 'advert':
+        if (e['ok'] == false) advertCode = (e['code'] as num?)?.toInt();
+        if (_sensing) _line('ble_event', e);
+      case 'scanFailed':
       case 'screen':
         if (_sensing) _line('ble_event', e);
     }
@@ -516,4 +734,11 @@ class NearbyService extends ChangeNotifier with WidgetsBindingObserver {
       _timer?.cancel();
     }
   }
+}
+
+/// "none" (not advertising), "ok", "fail" or "fail:<code>".
+String advertStatusOf(String? advertising, {required bool failed, int? code}) {
+  if (advertising == null) return 'none';
+  if (!failed) return 'ok';
+  return code == null ? 'fail' : 'fail:$code';
 }
