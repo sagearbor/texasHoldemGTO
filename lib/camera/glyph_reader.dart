@@ -54,6 +54,20 @@ int _redPureSMin = _redSMin + 30; // a red glyph's median saturation
 int _redInkVMax = 256; // warm light: lit skin is as orange as red ink, but brighter
 double _ringPaperMin = 0.5; // share of a glyph's surroundings that must be card stock
 int? _maxBlobs; // keep only this many glyph blobs (the most paper-ringed)
+bool _anyDeck = false; // also look for indices printed on artwork (see readGlyphs)
+
+/// Any-deck mode: an index on artwork counts when this share of its
+/// surroundings is clearly lighter than its ink (green channel, which
+/// keeps red and black ink both dark) ...
+const double _artRingLightMin = 0.55;
+
+/// ... by at least this much (0..255). (Card stock counts as light too.)
+const int _artLightDelta = 50;
+
+/// Any-deck mode: black ink on artwork is darker than this share of its
+/// surroundings' brightness (0.5 on card stock; small indices on artwork
+/// are often soft).
+const double _artBlackMax = 0.6;
 
 const int _paperVMin = 90;
 const int _redSMin = 110;
@@ -202,6 +216,38 @@ class GlyphReadResult {
   /// Stage timings in milliseconds.
   final Map<String, int> timingMs;
 
+  /// How far apart the two hero cards' nearest corner indices are, in
+  /// glyph sizes (null unless two were read). Diagnostics only: held pairs
+  /// span 1.6..5.8 on the owner's footage, which side-by-side cards on the
+  /// table can match.
+  final double? heroSpread;
+
+  /// Each hero card's glyph size over the frame's short side (same order
+  /// as [hero]). Two held cards are about the same size (ratio <= 1.34 on
+  /// the owner's footage); a card on the table beyond the hand is smaller.
+  final List<double> heroSizes;
+
+  /// Larger hero glyph size over the smaller (null unless two were read).
+  double? get heroSizeRatio => heroSizes.length == 2
+      ? math.max(heroSizes[0], heroSizes[1]) / math.min(heroSizes[0], heroSizes[1])
+      : null;
+
+  /// Mean hero glyph size over the frame's short side.
+  double? get heroSize => heroSizes.isEmpty ? null : heroSizes.reduce((a, b) => a + b) / heroSizes.length;
+
+  /// Each hero card's rank glyph, height over width in the upright crop
+  /// (same order as [hero]). A card lying on the table, seen from a phone
+  /// propped low, is squashed top to bottom (well under 1); one held up to
+  /// peek is not (1.04 and up on the owner's footage).
+  final List<double> heroAspects;
+
+  /// Different cards read confidently in this frame (two held cards: 2).
+  final int cardsInView;
+
+  /// Where each hero card's best corner index is: rank glyph centre over
+  /// the image width and height (0..1), same order as [hero].
+  final List<(double, double)> heroAt;
+
   const GlyphReadResult({
     required this.hero,
     required this.reads,
@@ -209,6 +255,11 @@ class GlyphReadResult {
     this.workWidth = 0,
     this.workHeight = 0,
     this.timingMs = const {},
+    this.heroSpread,
+    this.heroSizes = const [],
+    this.heroAspects = const [],
+    this.cardsInView = 0,
+    this.heroAt = const [],
   });
 
   static const empty = GlyphReadResult(hero: [], reads: [], boardCount: 0);
@@ -277,6 +328,13 @@ GlyphReadResult readGlyphsMessage(GlyphReadRequest r) => readGlyphs(r.rgba, r.wi
 /// [tta] = false classifies each glyph once instead of at three rotations
 /// (about half the time). Watch my cards uses it: agreement over several
 /// frames replaces the rotation voting.
+///
+/// [anyDeck]: decks that print the index on artwork instead of white card
+/// stock (an art deck's corner is a painting). Ink is also looked for away
+/// from card stock (dark in the green channel against its neighbourhood),
+/// and a glyph whose surroundings are not card stock still counts when
+/// most of them are clearly lighter than its ink. Only the CNN classifier
+/// sees those extra glyphs (its background class rejects artwork).
 GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
     {GlyphTemplates? templates,
     GlyphCnn? cnn,
@@ -286,8 +344,10 @@ GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
     bool warmLight = false,
     double ringPaperMin = 0.5,
     int? maxBlobs,
-    bool findBoard = true}) {
+    bool findBoard = true,
+    bool anyDeck = false}) {
   if (templates == null && cnn == null) throw ArgumentError('templates or cnn required');
+  _anyDeck = anyDeck;
   _paperSMax = warmLight ? 100 : _paperSMaxDefault;
   _redHueMax = warmLight ? 14 : 8;
   _redInkSMin = warmLight ? 90 : _redSMin;
@@ -317,7 +377,32 @@ GlyphReadResult readGlyphs(Uint8List rgba, int width, int height,
   }
   timing['hero'] = sw.elapsedMilliseconds - t0;
   timing['total'] = sw.elapsedMilliseconds;
+  final conf = cnn != null ? glyphCnnConfidentScore : glyphConfidentScore;
+  double? spread;
+  if (hero.length == 2) {
+    final a = [for (final r in reads) if (r.card == hero[0].card) r];
+    final b = [for (final r in reads) if (r.card == hero[1].card) r];
+    var best = double.infinity;
+    for (final p in a) {
+      for (final q in b) {
+        final d = math.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y)) / ((p.md + q.md) / 2);
+        if (d < best) best = d;
+      }
+    }
+    spread = best;
+  }
   return GlyphReadResult(
+    heroSpread: spread,
+    heroSizes: [for (final c in hero) reads.firstWhere((r) => r.card == c.card).md / img.s],
+    heroAspects: [for (final c in hero) reads.firstWhere((r) => r.card == c.card).aspect],
+    heroAt: [
+      for (final c in hero)
+        () {
+          final r = reads.firstWhere((r) => r.card == c.card);
+          return (r.x / img.w, r.y / img.h);
+        }()
+    ],
+    cardsInView: {for (final r in reads) if (r.score >= conf) r.card}.length,
     hero: hero,
     reads: [
       for (final r in reads)
@@ -844,13 +929,50 @@ class _Blob {
 
   /// Share of the surroundings that is card stock (how "on a card" it is).
   double ring = 1;
+
+  /// A "10" printed as two separate digits: the indices of the two blobs
+  /// it was merged from (null for an ordinary blob).
+  (int, int)? parts;
   _Blob(this.x, this.y, this.w, this.h, this.cx, this.cy, this.md, this.red, this.mask);
+}
+
+/// One blob from two (a "1" and a "0" with a gap between them).
+_Blob _mergeBlobs(_Blob a, _Blob b, int ia, int ib) {
+  final x0 = math.min(a.x, b.x), y0 = math.min(a.y, b.y);
+  final x1 = math.max(a.x + a.w, b.x + b.w), y1 = math.max(a.y + a.h, b.y + b.h);
+  final w = x1 - x0, h = y1 - y0;
+  final mask = Float64List(w * h);
+  var na = 0, nb = 0;
+  for (final (bl, isA) in [(a, true), (b, false)]) {
+    for (var y = 0; y < bl.h; y++) {
+      for (var x = 0; x < bl.w; x++) {
+        if (bl.mask[y * bl.w + x] == 0) continue;
+        mask[(bl.y - y0 + y) * w + bl.x - x0 + x] = 255;
+        if (isA) {
+          na++;
+        } else {
+          nb++;
+        }
+      }
+    }
+  }
+  final cx = (a.cx * na + b.cx * nb) / math.max(1, na + nb), cy = (a.cy * na + b.cy * nb) / math.max(1, na + nb);
+  return _Blob(x0, y0, w, h, cx, cy, math.max(w, h).toDouble(), a.red, mask)
+    ..ring = math.min(a.ring, b.ring)
+    ..parts = (ia, ib);
 }
 
 class _Read {
   final int card, i, j;
   final double score, md;
-  _Read(this.card, this.score, this.i, this.j, this.md);
+
+  /// Rank blob merged from two ("10"): the source blobs (CNN path).
+  (int, int)? parts;
+
+  /// Centre of the rank glyph (working-image pixels) and its height over
+  /// its width.
+  final double x, y, aspect;
+  _Read(this.card, this.score, this.i, this.j, this.md, [this.x = 0, this.y = 0, this.aspect = 1]);
 }
 
 List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, double maxFrac = 0.14}) {
@@ -877,20 +999,30 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
       ii[(y + 1) * (w + 1) + x + 1] = ii[y * (w + 1) + x + 1] + rowSum;
     }
   }
+  // Any deck: away from card stock, the same threshold on the green
+  // channel (artwork is often warm, so its blue, hence min(R,G,B), is low).
+  final iiG = _anyDeck ? _integral(img.g, w, h) : null;
   final r = block ~/ 2;
   final redM = Uint8List(n), darkM = Uint8List(n);
   for (var y = 0; y < h; y++) {
     final y0 = math.max(0, y - r), y1 = math.min(h, y + r + 1);
     for (var x = 0; x < w; x++) {
       final q = y * w + x;
-      if (nearPaper[q] == 0) continue;
+      final near = nearPaper[q] != 0;
+      if (!near && iiG == null) continue;
       if (redInk[q] != 0) {
         redM[q] = 1;
         continue;
       }
       final x0 = math.max(0, x - r), x1 = math.min(w, x + r + 1);
-      final mean = _boxSum(ii, w, x0, y0, x1, y1) / ((x1 - x0) * (y1 - y0));
-      if (hsv.minc[q] <= mean.round() - 18) darkM[q] = 1;
+      final area = (x1 - x0) * (y1 - y0);
+      if (near) {
+        final mean = _boxSum(ii, w, x0, y0, x1, y1) / area;
+        if (hsv.minc[q] <= mean.round() - 18) darkM[q] = 1;
+      } else {
+        final mean = _boxSum(iiG!, w, x0, y0, x1, y1) / area;
+        if (img.g[q] <= mean.round() - 18) darkM[q] = 1;
+      }
     }
   }
   final labels = Int32List(n);
@@ -907,11 +1039,25 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
     final md = math.max(bw, bh);
     if (md < lo || md > hi) continue;
     if (c.area < 0.12 * bw * bh || math.min(bw, bh) < 0.12 * md) continue;
+    final hs = <int>[], ss = <int>[], vs = <int>[], gs = <int>[];
+    final mask = Float64List(bw * bh);
+    for (var y = c.minY; y <= c.maxY; y++) {
+      for (var x = c.minX; x <= c.maxX; x++) {
+        final q = y * w + x;
+        if (labels[q] != lab) continue;
+        mask[(y - c.minY) * bw + x - c.minX] = 255;
+        hs.add(hsv.h[q]);
+        ss.add(hsv.s[q]);
+        vs.add(hsv.v[q]);
+        if (_anyDeck) gs.add(img.g[q]);
+      }
+    }
+    final inkG = _anyDeck ? _median(gs) : 0.0;
     final pad = (md * 0.3).toInt() + 2;
     final x0 = math.max(0, c.minX - pad), y0 = math.max(0, c.minY - pad);
     final x1 = math.min(w, c.maxX + 1 + pad), y1 = math.min(h, c.maxY + 1 + pad);
-    var ringN = 0, ringPaper = 0;
-    final ringV = <int>[];
+    var ringN = 0, ringPaper = 0, ringLight = 0;
+    final ringV = <int>[], lightV = <int>[];
     for (var y = y0; y < y1; y++) {
       final inRows = y >= c.minY && y <= c.maxY;
       for (var x = x0; x < x1; x++) {
@@ -922,28 +1068,29 @@ List<_Blob> _findGlyphBlobs(_Planes img, _Hsv hsv, {double minFrac = 0.016, doub
           ringPaper++;
           ringV.add(hsv.v[q]);
         }
+        if (_anyDeck && (paper[q] != 0 || img.g[q] >= inkG + _artLightDelta)) {
+          ringLight++;
+          lightV.add(hsv.v[q]);
+        }
       }
     }
-    if (ringN == 0 || ringPaper / ringN < _ringPaperMin) continue;
-    final hs = <int>[], ss = <int>[], vs = <int>[];
-    final mask = Float64List(bw * bh);
-    for (var y = c.minY; y <= c.maxY; y++) {
-      for (var x = c.minX; x <= c.maxX; x++) {
-        final q = y * w + x;
-        if (labels[q] != lab) continue;
-        mask[(y - c.minY) * bw + x - c.minX] = 255;
-        hs.add(hsv.h[q]);
-        ss.add(hsv.s[q]);
-        vs.add(hsv.v[q]);
-      }
+    if (ringN == 0) continue;
+    var ring = ringPaper / ringN;
+    var paperV = ringV.isEmpty ? 255.0 : _median(ringV);
+    var onArt = false;
+    if (ring < _ringPaperMin) {
+      // Any deck: an index on artwork, its surroundings lighter than its ink.
+      if (!_anyDeck || ringLight / ringN < _artRingLightMin) continue;
+      ring = 0.9 * ringLight / ringN;
+      paperV = _median(lightV);
+      onArt = true;
     }
-    final paperV = ringV.isEmpty ? 255.0 : _median(ringV);
     final hue = _median(hs), sat = _median(ss), val = _median(vs);
     // Ink purity: clearly dark (black) or saturated pure red.
     final isRed = (hue <= _redHueMax - 1 || hue >= 168) && sat > _redPureSMin;
-    final isBlack = val < 0.5 * paperV && !isRed;
+    final isBlack = val < (onArt ? _artBlackMax : 0.5) * paperV && !isRed;
     if (!(isRed || isBlack)) continue;
-    blobs.add(_Blob(c.minX, c.minY, bw, bh, c.cx, c.cy, md.toDouble(), isRed, mask)..ring = ringPaper / ringN);
+    blobs.add(_Blob(c.minX, c.minY, bw, bh, c.cx, c.cy, md.toDouble(), isRed, mask)..ring = ring);
   }
   return blobs;
 }
@@ -1107,7 +1254,7 @@ List<_Read> _readIndices(_Planes img, _Hsv hsv, GlyphTemplates t, List<_Rect> bo
       }
       final sb = _best(agg);
       if (sb == null) continue;
-      cands.add(_Read(makeCard(rb.$1, sb.$1), 0.5 * (rb.$2 + sb.$2), i, j, meanMd));
+      cands.add(_Read(makeCard(rb.$1, sb.$1), 0.5 * (rb.$2 + sb.$2), i, j, meanMd, a.cx, a.cy, a.h / a.w));
     }
   }
   cands.sort((x, y) => y.score.compareTo(x.score));
@@ -1240,15 +1387,35 @@ List<_Read> _readIndicesCnn(
     _Planes img, _Hsv hsv, GlyphCnn cnn, List<_Rect> board, List<double> tta, Map<String, int> stats) {
   final sw = Stopwatch()..start();
   final blobs = _heroBlobs(img, hsv, board);
+  final nSingle = blobs.length;
+  // A "10" whose digits do not touch is two blobs: also try each close,
+  // same-size, same-colour pair as one rank glyph (read only as a ten).
+  // Any-deck mode only (a standard deck's 10 reads fine without).
+  for (var i = 0; _anyDeck && i < nSingle; i++) {
+    for (var j = i + 1; j < nSingle; j++) {
+      final a = blobs[i], b = blobs[j];
+      if (a.red != b.red) continue;
+      final big = math.max(a.md, b.md), small = math.min(a.md, b.md);
+      if (big > 1.3 * small) continue;
+      final d = math.sqrt((a.cx - b.cx) * (a.cx - b.cx) + (a.cy - b.cy) * (a.cy - b.cy));
+      if (d < 0.3 * big || d > 1.0 * big) continue;
+      blobs.add(_mergeBlobs(a, b, i, j));
+    }
+  }
   stats['blobs'] = sw.elapsedMilliseconds;
-  stats['nBlobs'] = blobs.length;
-  var calls = 0;
+  stats['nBlobs'] = nSingle;
+  var calls = 0, merged = 0;
   final reads = <_Read>[];
   for (var i = 0; i < blobs.length; i++) {
     final a = blobs[i];
-    for (var j = 0; j < blobs.length; j++) {
+    for (var j = 0; j < nSingle; j++) {
       if (i == j) continue;
       final b = blobs[j];
+      final pa = a.parts;
+      if (pa != null) {
+        // never a part of itself; a suit is smaller than a "10"
+        if (pa.$1 == j || pa.$2 == j || b.md > 0.9 * a.md) continue;
+      }
       if (a.red != b.red) continue;
       final ratio = a.md / b.md;
       if (!(ratio > 0.55 && ratio < 2.2)) continue;
@@ -1257,12 +1424,21 @@ List<_Read> _readIndicesCnn(
       final meanMd = (a.md + b.md) / 2;
       if (!(dist > 0.55 * meanMd && dist < 1.9 * meanMd)) continue;
       final ux = dx / dist, uy = dy / dist;
+      if (pa != null) {
+        // The two digits sit side by side: across the rank->suit direction.
+        final p1 = blobs[pa.$1], p2 = blobs[pa.$2];
+        final ex = p2.cx - p1.cx, ey = p2.cy - p1.cy;
+        final el = math.sqrt(ex * ex + ey * ey);
+        if ((ex * ux + ey * uy).abs() > 0.5 * el) continue;
+      }
       final pr = _ttaProbs(cnn, img, a, ux, uy, tta);
       calls += tta.length;
+      if (pa != null) merged += tta.length;
       var r = 0;
       for (var k = 1; k < 13; k++) {
         if (pr[k] > pr[r]) r = k;
       }
+      if (pa != null && r != 8) continue; // merged digits: a ten or nothing
       // score = P(rank) * P(suit) <= P(rank): skip the suit crops (half the
       // CNN work; Watch my cards runs this several times a second).
       if (pr[r] < _cnnScoreMin) continue;
@@ -1272,12 +1448,36 @@ List<_Read> _readIndicesCnn(
       final su = ps[glyphCnnSuit0 + allowed[0]] >= ps[glyphCnnSuit0 + allowed[1]] ? allowed[0] : allowed[1];
       final score = pr[r] * ps[glyphCnnSuit0 + su];
       if (score < _cnnScoreMin) continue;
-      reads.add(_Read(makeCard(r, su), score, i, j, meanMd));
+      reads.add(_Read(makeCard(r, su), score, i, j, meanMd, a.cx, a.cy, a.h / a.w)..parts = pa);
     }
   }
   stats['cnnCalls'] = calls;
-  reads.sort((x, y) => y.score.compareTo(x.score));
-  return reads;
+  stats['cnnMerged'] = merged;
+  if (blobs.length == nSingle) {
+    reads.sort((x, y) => y.score.compareTo(x.score));
+    return reads;
+  }
+  // A ten read from merged digits wins over reads of one of its digits
+  // with the same suit glyph (a lone "0" can look like a Q).
+  reads.sort((x, y) => x.parts != null && y.parts == null
+      ? -1
+      : x.parts == null && y.parts != null
+          ? 1
+          : y.score.compareTo(x.score));
+  final kept = <_Read>[];
+  for (final r in reads) {
+    final rp = r.parts;
+    final rankBlobs = rp == null ? {r.i} : {rp.$1, rp.$2};
+    final clash = kept.any((k) {
+      if (k.j != r.j) return false;
+      final kp = k.parts;
+      final kb = kp == null ? {k.i} : {kp.$1, kp.$2};
+      return kb.any(rankBlobs.contains);
+    });
+    if (!clash) kept.add(r);
+  }
+  kept.sort((x, y) => y.score.compareTo(x.score));
+  return kept;
 }
 
 /// Top two distinct cards (each card's best read).
